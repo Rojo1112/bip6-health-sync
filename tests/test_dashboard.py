@@ -101,7 +101,7 @@ def _build_synthetic_data_dir(base: Path) -> None:
         "items": [
             {
                 "id": "syn_run_01",
-                "start_date_local": "2025-05-03T19:30:00",
+                "start_date_local": "2025-05-03T21:15:00",
                 "type": "Run",
                 "name": "Trote sintetico 5k",
                 "moving_time": 1800,
@@ -115,6 +115,20 @@ def _build_synthetic_data_dir(base: Path) -> None:
                 "icu_training_load": 54.0,
                 "trimp": 92.0,
                 "start_latlng": [10.0, -70.0],
+            },
+            {
+                "id": "syn_swim_01",
+                "start_date_local": "2025-05-02T17:00:00",
+                "type": "Swim",
+                "name": "Natacion sintetica",
+                "moving_time": 600,
+                "elapsed_time": 600,
+                "distance": 400.0,
+                "average_heartrate": 130,
+                "max_heartrate": 155,
+                "calories": 120,
+                "icu_training_load": 10.0,
+                "trimp": 12.0,
             },
             {
                 "id": "syn_wt_01",
@@ -134,11 +148,11 @@ def _build_synthetic_data_dir(base: Path) -> None:
     }
     (base / "intervals_activities.json").write_text(json.dumps(activities), encoding="utf-8")
 
-    # Stream ~1 Hz sintetico para carrera (con deriva y leve desacople Pa:Hr)
+    # Stream ~1 Hz sintetico para carrera (con deriva, desacople Pa:Hr y >30% caminata no estacionaria)
     t_run = list(range(0, 1800))
     hr_run = [154 if i < 900 else 170 for i in t_run]
     hr_run[-1] = 190
-    vel_run = [2.85 if i < 900 else 2.72 for i in t_run]
+    vel_run = [1.4 if i < 650 else (2.85 if i < 900 else 2.72) for i in t_run]
     cad_run = [84 for _ in t_run]
     (base / "intervals_streams" / "syn_run_01.json").write_text(
         json.dumps(
@@ -246,6 +260,20 @@ def _build_synthetic_data_dir(base: Path) -> None:
     (base / "watch_snapshots" / "2025-05-04_090000.json").write_text(json.dumps(snap_04), encoding="utf-8")
     (base / "watch_latest.json").write_text(json.dumps(snap_04), encoding="utf-8")
 
+    # Diario sintetico con cafeina <8.8h antes de dormir (Gardiner 2023)
+    journal = {
+        "schema": "bip6-journal-v1",
+        "entries": {
+            "2025-05-03": {
+                "date": "2025-05-03",
+                "preworkout": "1 cafe",
+                "preworkout_time": "18:00",
+                "morning_feel": 7,
+            }
+        },
+    }
+    (base / "journal.json").write_text(json.dumps(journal), encoding="utf-8")
+
 
 class DashboardMetricsTests(unittest.TestCase):
     def test_synthetic_overview_algorithms_and_cross_analysis(self) -> None:
@@ -265,14 +293,20 @@ class DashboardMetricsTests(unittest.TestCase):
             self.assertEqual(d04["spo2_sleep"]["lt90"], 0)
             self.assertGreaterEqual(d04["spo2_sleep"]["count"], 10)
 
-            # Vista nocturna multimodal + respiracion honesta (null)
+            # Vista nocturna multimodal + respiracion honesta (null) + asteriscos en fases PPG
             sd04 = ov["sleep_diagnostics"]["by_day"]["2025-05-04"]
             self.assertEqual(len(sd04["meters"]), 5)
+            deep_m = next(m for m in sd04["meters"] if m["id"] == "deep")
+            rem_m = next(m for m in sd04["meters"] if m["id"] == "rem")
+            self.assertTrue(deep_m["label"].endswith("*"))
+            self.assertTrue(rem_m["label"].endswith("*"))
+            self.assertNotEqual(deep_m["status"], "alert")
+            self.assertIn("Baron", ov["sleep_diagnostics"]["anti_orthosomnia_note"])
             self.assertGreater(len(sd04["night_hr_points"]), 50)
             self.assertGreater(len(sd04["night_spo2_points"]), 5)
             self.assertFalse(sd04["respiration"]["available"])
 
-            # Auditoria de 4 algoritmos abiertos
+            # Auditoria de 4 algoritmos abiertos + reglas cientificas
             algos = {a["id"]: a for a in ov["algorithm_audit"]["algorithms"]}
             self.assertEqual(set(algos.keys()), {"load", "autonomic", "sleep_regularity", "signal_quality"})
             calib = algos["load"]["calibration"]
@@ -282,17 +316,32 @@ class DashboardMetricsTests(unittest.TestCase):
             run_cmp = next(a for a in algos["load"]["activities"] if a["id"] == "syn_run_01")
             self.assertGreater(run_cmp["banister_real_m"], run_cmp["banister_watch_cfg"])
             self.assertIsNotNone(run_cmp["pahr"])
-            self.assertGreater(run_cmp["pahr"]["pahr_pct"], 10.0)
+            self.assertTrue(run_cmp["pahr"]["non_stationary"])
+            self.assertGreater(run_cmp["pahr"]["walk_pct"], 25.0)
             self.assertIsNotNone(algos["autonomic"]["stats"]["swc_lo_ms"])
+            self.assertNotIn("regularity_proxy", algos["sleep_regularity"]["stats"])
+            self.assertIsNone(algos["sleep_regularity"]["stats"]["regularity_and_sjl"]["social_jetlag_min"])
             self.assertFalse(algos["signal_quality"]["stats"]["respiration_available"])
+            self.assertIn("semaphore", ov["algorithm_audit"]["reliability_and_biases"])
 
-            # Retroalimentacion cruzada T-1 -> Noche y Hoy + Foco Trote
+            # Retroalimentacion cruzada T-1 -> Noche y Hoy + Swim PPG + Leota <4h + Gardiner cafeina
             cross = ov["cross_analysis"]
             types_map = {wt["type"]: wt for wt in cross["by_workout_type"]}
             self.assertIn("Run", types_map)
             self.assertIn("WeightTraining", types_map)
+            self.assertIn("Swim", types_map)
             self.assertTrue(types_map["Run"]["is_running"])
             self.assertTrue(types_map["WeightTraining"]["ppg_caveat"])
+            self.assertTrue(types_map["Swim"]["ppg_caveat"])
+            self.assertNotIn("spo2_min_avg", types_map["WeightTraining"]["next_night"])
+            self.assertIn("spo2_median_avg", types_map["WeightTraining"]["next_night"])
+
+            # Regla Leota <4h (21:15 + 30m = 21:45 -> sueno 01:00 = 3h 15m < 4h)
+            self.assertEqual(len(cross["late_exercise_alerts"]), 1)
+            self.assertLess(cross["late_exercise_alerts"][0]["gap_hours"], 4.0)
+            # Regla Gardiner cafeina (18:00 -> 01:00 = 7.0h < 8.8h)
+            self.assertEqual(len(cross["caffeine_alerts"]), 1)
+            self.assertEqual(cross["caffeine_alerts"][0]["level"], "warn")
 
             rf = cross["running_focus"]
             self.assertIsNotNone(rf)
@@ -300,13 +349,17 @@ class DashboardMetricsTests(unittest.TestCase):
             self.assertEqual(rf["next_night"]["date"], "2025-05-04")
             self.assertEqual(rf["next_night"]["rhr_delta"], 4)
             self.assertTrue(rf["next_night"]["was_running"])
+            self.assertTrue(rf["pahr_non_stationary"])
 
             groups = {g["category"]: g for g in cross["groups_comparison"]}
             self.assertEqual(groups["run"]["n"], 1)
-            self.assertEqual(groups["other"]["n"], 1)
+            self.assertEqual(groups["other"]["n"], 2)
 
-            # Veredicto ejecutivo compuesto
+            # Veredicto ejecutivo heuristico (sin bono +5 por SpO2 normal)
             ev = ov["executive_verdict"]
+            self.assertTrue(ev["is_heuristic"])
+            self.assertIn("no validados", ev["heuristic_label"])
+            self.assertNotIn("+5", ev["formula_note"])
             self.assertTrue(15 <= ev["readiness_score"] <= 98)
             self.assertEqual(len(ev["cards"]), 3)
 

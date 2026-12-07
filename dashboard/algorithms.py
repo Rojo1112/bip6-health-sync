@@ -1,14 +1,14 @@
 """Algoritmos abiertos basados en literatura revisada por pares vs algoritmos cerrados del Amazfit Bip 6.
 
-Cada comparativa entrega:
-- Formula matematica exacta y referencia primaria verificada.
-- Valores calculados dinamicamente sobre los datos crudos locales (sin GPS).
-- Sesgo cuantificado del reloj cuando existe (ej. hr_zones.rest vs rHR real medida).
-- Limites honestos de muestra (n) y de hardware (sin PPG crudo ni EEG).
+Separa estrictamente en cada salida:
+- [medido]: valores directos del reloj o Intervals.icu (sin GPS).
+- [algoritmo validado]: formulas publicadas reproducibles sobre series crudas locales.
+- [limite]: sesgos de muestra (n), sensor optico PPG y hardware del Amazfit Bip 6.
 """
 
 from __future__ import annotations
 
+from datetime import date
 import json
 import math
 from pathlib import Path
@@ -64,7 +64,7 @@ def _calc_pahr_decoupling(
     hrs: list[Any],
     min_pairs: int = 60,
 ) -> dict[str, Any] | None:
-    """Calcula desacople aerobico Pa:Hr (%) comparando eficiencia (vel/FC) 1a vs 2a mitad."""
+    """Calcula desacople aerobico Pa:Hr (%) con control de estacionariedad (caminar-trotar) y aviso sin barometro."""
     pairs = [
         (float(v), float(h))
         for v, h in zip(vels, hrs)
@@ -88,12 +88,26 @@ def _calc_pahr_decoupling(
     if ef1 <= 0:
         return None
     pahr = round((ef1 - ef2) / ef1 * 100.0, 1)
+
+    walk_cnt = sum(1 for v, _ in pairs if 0.5 < v < 1.8)
+    walk_pct = round(walk_cnt * 100.0 / len(pairs), 1)
+    non_stationary = walk_pct > 25.0
+    caveat_parts: list[str] = []
+    if non_stationary:
+        caveat_parts.append(f"No estacionario: caminar–trotar ({walk_pct} % en 0,5–1,8 m/s)")
+    caveat_parts.append("sin barómetro ni GPS (pendientes sesgan Pa:Hr)")
+
     return {
         "pahr_pct": pahr,
         "ef_first": round(ef1 * 1000, 2),
         "ef_second": round(ef2 * 1000, 2),
         "samples": len(pairs),
         "duration_adequate": len(pairs) >= 1800,
+        "walk_pct": walk_pct,
+        "non_stationary": non_stationary,
+        "non_stationary_label": "No estacionario: caminar–trotar" if non_stationary else "Ritmo relativamente continuo",
+        "barometer_caveat": "El Bip 6 carece de barómetro y el GPS se descarta por privacidad; desniveles sesgan Pa:Hr.",
+        "caveat_short": " · ".join(caveat_parts),
     }
 
 
@@ -121,6 +135,11 @@ def _load_stream_map(data_dir: Path, activity_id: str) -> dict[str, list[Any]]:
     return st_map
 
 
+def _fmt_hhmm_rel(minutes: float) -> str:
+    rem = int(round(minutes)) % 1440
+    return f"{rem // 60:02d}:{rem % 60:02d}"
+
+
 def build_algorithm_audit(
     data_dir: Path,
     daily_series: list[dict[str, Any]],
@@ -130,7 +149,7 @@ def build_algorithm_audit(
     spo2_series: list[dict[str, Any]],
 ) -> dict[str, Any]:
     """Ejecuta y audita 4 algoritmos abiertos contra los algoritmos cerrados del Amazfit Bip 6."""
-    # 1) RECUPERACION AUTONOMICA: Plews (2012/2014) + Buchheit (2014)
+    # 1) RECUPERACION AUTONOMICA: Plews (2012/2014) + Buchheit (2014) + Manresa-Rocamora (2021) + PAI (Nauman/HUNT)
     hrv_rows = [d for d in daily_series if isinstance(d.get("hrv_rmssd"), (int, float)) and d["hrv_rmssd"] > 0]
     lns = [math.log(float(d["hrv_rmssd"])) for d in hrv_rows]
     ln_mu = _mean(lns)
@@ -180,31 +199,32 @@ def build_algorithm_audit(
         "title": "Recuperación autonómica (ln rMSSD + SWC)",
         "verdict_vs_watch": "Mejor en transparencia y señal/ruido",
         "verdict_level": "ok",
-        "paper": "Plews et al. (2012, EJAP; 2014, IJSPP) · Buchheit (2014, Front. Physiol.)",
-        "formula": "ln(rMSSD), CV = SD/media, SWC = ±0,5·SD (provisional si n<14) y ratio ln(rMSSD)/RR_s",
+        "paper": "Plews et al. (2012, EJAP; 2014, IJSPP) · Buchheit (2014, Front. Physiol.) · Manresa-Rocamora et al. (2021, IJERPH) · Nauman / HUNT (PAI*)",
+        "formula": "ln(rMSSD), CV = SD/media, SWC = ±0,5·SD (provisional si n<14–30) y ratio ln(rMSSD)/RR_s",
         "watch_side": {
-            "name": "Amazfit Bip 6 (Zepp)",
-            "value": f"Rec. {device.get('recovery_hours') or '—'} h* · Pts sueño {last_sleep_score or '—'}*",
-            "problem": "Caja negra cerrada: no muestra bandas de incertidumbre ni separa variaciones normales del ruido diario.",
+            "name": "Amazfit Bip 6 (Zepp*)",
+            "value": f"Rec. {device.get('recovery_hours') or '—'} h* · PAI 7d {device.get('pai_total') or '—'}* · Pts sueño {last_sleep_score or '—'}*",
+            "problem": "Caja negra cerrada sin bandas de ruido diario (~10–12 % en rMSSD). Además, PAI ≥ 100 es referencia cardiovascular poblacional (HUNT), no marcador de fatiga aguda ni muscular.",
         },
         "open_side": {
-            "name": "Algoritmo abierto (Plews/Buchheit)",
-            "value": f"SWC {swc_lo_ms or '—'}–{swc_hi_ms or '—'} ms · CV {cv_pct or '—'} % (n={len(hrv_rows)})",
+            "name": "Algoritmo validado (Plews/Buchheit)",
+            "value": f"SWC {swc_lo_ms or '—'}–{swc_hi_ms or '—'} ms · CV {cv_pct or '—'} % (n={len(hrv_rows)}, provisional)",
             "feedback": (
-                f"Con n={len(hrv_rows)} noches (mínimo ≥3/sem de Plews 2014; banda provisional hasta n≥14), "
-                f"tu banda SWC es {swc_lo_ms or '—'}–{swc_hi_ms or '—'} ms. "
-                f"Bajo SWC: {', '.join(below_days) or 'ninguna'}. "
-                f"Sobre SWC: {', '.join(above_days) or 'ninguna'}. "
-                f"Ratio ln(rMSSD)/RR_s en {ratio_rng} (sin señal de saturación parasimpática)."
+                f"[algoritmo validado] Con n={len(hrv_rows)} noches (mínimo ≥3/sem de Plews 2014; línea base sólida desde n≥14–30), "
+                f"tu banda SWC provisional es {swc_lo_ms or '—'}–{swc_hi_ms or '—'} ms. "
+                f"Bajo SWC: {', '.join(below_days) or 'ninguna'}. Sobre SWC: {', '.join(above_days) or 'ninguna'}. "
+                f"Ratio ln(rMSSD)/RR_s en {ratio_rng}. No decidas por 1 sola noche (ruido diario ~10–12 % en rMSSD)."
             ),
         },
         "audit_checks": [
-            f"[medido] Cumplimiento semanal: {len(hrv_rows)} noches con HRV (≥3 noches/sem recomendado).",
-            f"[límite] Con n={len(hrv_rows)} (<14 noches), la banda SWC se recalibra automáticamente al acumular más días.",
-            "[límite] El HRV diario depende de que Zepp sincronice la noche hacia Intervals.icu.",
+            f"[medido] n={len(hrv_rows)} noches con HRV rMSSD (≥3 noches/sem recomendado para media móvil).",
+            "[límite] Ruido diario ~10–12 % en rMSSD: nunca tomar decisiones fuertes por 1 noche aislada; base estable desde n ≥ 14–30.",
+            "[límite] Transferencia parcial: la evidencia HRV-guided (Manresa-Rocamora et al., 2021, IJERPH) proviene sobre todo de resistencia pura con ECG/banda, no de entrenamiento mixto con PRV óptica de muñeca.",
+            "[límite] PAI* ≥ 100 (Nauman / cohorte HUNT) mide dosis cardiovascular poblacional a 7 días, NO fatiga muscular ni recuperación aguda.",
         ],
         "stats": {
             "n": len(hrv_rows),
+            "baseline_mature": len(hrv_rows) >= 14,
             "ln_mean": round(ln_mu, 3) if ln_mu is not None else None,
             "ln_sd": round(ln_sd, 3) if ln_sd is not None else None,
             "cv_pct": cv_pct,
@@ -215,7 +235,7 @@ def build_algorithm_audit(
         },
     }
 
-    # 2) CARGA INTERNA CALIBRADA: Banister TRIMPexp (1991) + Pa:Hr
+    # 2) CARGA INTERNA CALIBRADA: Banister TRIMPexp (1991) + Pa:Hr + Sesgos PPG (Bent 2020, Zhang 2020, Agua, INTERLIVE 2022)
     wk_zones = (
         latest_watch_payload.get("workout", {}).get("hr_zones")
         if isinstance(latest_watch_payload.get("workout"), dict)
@@ -225,6 +245,7 @@ def build_algorithm_audit(
     wk_range = wk_zones.get("range") if isinstance(wk_zones, dict) and isinstance(wk_zones.get("range"), list) else []
     watch_hrmax_cfg = int(wk_range[-1]) if wk_range else 199
     hrmax_obs = max([int(a["hr_max"]) for a in activities if a.get("hr_max")] or [190])
+    outdoor_runs_n = sum(1 for a in activities if a.get("type") == "Run")
 
     act_comparisons: list[dict[str, Any]] = []
     total_real_m = 0.0
@@ -246,6 +267,7 @@ def build_algorithm_audit(
 
         pahr = _calc_pahr_decoupling(vels, hrs) if a.get("type") in ("Run", "VirtualRun") else None
         is_strength = a.get("type") == "WeightTraining"
+        is_swim = a.get("type") == "Swim"
 
         total_real_m += tr_real_m
         total_real_f += tr_real_f
@@ -271,6 +293,8 @@ def build_algorithm_audit(
                 "watch_bias_pct": bias_pct,
                 "pahr": pahr,
                 "ppg_strength_caveat": is_strength,
+                "ppg_water_caveat": is_swim,
+                "ppg_caveat": is_strength or is_swim,
             }
         )
 
@@ -280,23 +304,30 @@ def build_algorithm_audit(
     latest_run_cmp = next((x for x in act_comparisons if x["type"] in ("Run", "VirtualRun") and x.get("pahr")), None)
     pahr_txt = ""
     if latest_run_cmp and latest_run_cmp.get("pahr"):
+        po = latest_run_cmp["pahr"]
         dist_km = round((latest_run_cmp.get("distance_m") or 0.0) / 1000.0, 2)
         pahr_txt = (
-            f" Desacople aeróbico Pa:Hr en tu carrera más reciente ({dist_km} km): "
-            f"{'+' if latest_run_cmp['pahr']['pahr_pct'] >= 0 else ''}{latest_run_cmp['pahr']['pahr_pct']} % "
-            "(referencia estable <5 %)."
+            f" Pa:Hr en tu carrera más reciente ({dist_km} km): "
+            f"{'+' if po['pahr_pct'] >= 0 else ''}{po['pahr_pct']} % "
+            f"[{po['caveat_short']}]."
         )
+
+    vo2_val = device.get("vo2max")
+    vo2_note = (
+        f"[límite] VO₂Max* ({vo2_val}): según consenso INTERLIVE (Molina-Garcia et al., 2022, Sports Medicine), los wearables presentan error individual frecuente >10 % MAPE"
+        + (f", aquí agravado por provenir de solo n={outdoor_runs_n} carrera exterior sin HRmax de laboratorio." if outdoor_runs_n <= 1 else ".")
+    )
 
     load_algo = {
         "id": "load",
         "title": "Carga interna Banister TRIMPexp + Pa:Hr",
         "verdict_vs_watch": "Superior (corrige descalibración del reloj)",
         "verdict_level": "ok",
-        "paper": "Banister (1991, TRIMPexp) · Friel / Coyle (Desacople Pa:Hr) · Zhang et al. (2020, sesgo PPG en fuerza)",
+        "paper": "Banister (1991, TRIMPexp) · Friel/Coyle (Pa:Hr) · Bent et al. (2020, npj Digital Medicine) · Zhang et al. (2020) · INTERLIVE / Molina-Garcia et al. (2022, Sports Medicine)",
         "formula": "Σ (Δt/60) · ΔHR · Y · exp(k·ΔHR) a ~1 Hz con rHR real y HRmax observado; Pa:Hr = (EF₁ − EF₂)/EF₁",
         "watch_side": {
-            "name": "Amazfit Bip 6 (zonas por defecto)",
-            "value": f"Rest {watch_rhr_cfg} / Max {watch_hrmax_cfg} bpm · Carga* {device.get('training_load_watch') or '—'} · PAI* {device.get('pai_total') or '—'}",
+            "name": "Amazfit Bip 6 (zonas por defecto*)",
+            "value": f"Rest {watch_rhr_cfg} / Max {watch_hrmax_cfg} bpm · Carga* {device.get('training_load_watch') or '—'} · VO₂Max* {vo2_val or '—'}",
             "problem": (
                 f"El reloj usa reposo={watch_rhr_cfg} y máx={watch_hrmax_cfg} bpm frente a tus valores medidos "
                 f"({rhr_real_mean} / {hrmax_obs} bpm), generando un sesgo de {overall_bias if overall_bias is not None else '—'} % "
@@ -307,16 +338,17 @@ def build_algorithm_audit(
             "name": "Banister TRIMPexp calibrado (1 Hz)",
             "value": f"Total {round(total_real_m,1)} (k=1,92) / {round(total_real_f,1)} (k=1,67) vs {round(total_watch_cfg,1)} sin calibrar",
             "feedback": (
-                f"Al reemplazar las zonas por defecto del reloj ({watch_rhr_cfg}/{watch_hrmax_cfg} bpm) por tu rHR real "
-                f"({rhr_real_mean} bpm) y pico observado ({hrmax_obs} bpm), la carga interna total pasa de "
-                f"{round(total_watch_cfg,1)} a {round(total_real_m,1)} ({overall_bias if overall_bias is not None else '—'} % sesgo del reloj)."
-                f"{pahr_txt}"
+                f"[algoritmo validado] Al reemplazar las zonas por defecto ({watch_rhr_cfg}/{watch_hrmax_cfg} bpm) por tu rHR real "
+                f"({rhr_real_mean} bpm) y pico observado ({hrmax_obs} bpm), la carga pasa de "
+                f"{round(total_watch_cfg,1)} a {round(total_real_m,1)} ({overall_bias if overall_bias is not None else '—'} % sesgo).{pahr_txt}"
             ),
         },
         "audit_checks": [
             f"[medido] Descalibración en zonas del reloj: hr_zones.rest={watch_rhr_cfg} vs rHR real media {rhr_real_mean} bpm (mín {rhr_real_min}).",
-            f"[límite] HRmax={hrmax_obs} bpm es pico de campo observado, no prueba máxima de laboratorio.",
-            "[límite] En fuerza (WeightTraining), el PPG óptico de muñeca tiende a subestimar pulso (~−7,26 bpm; Zhang et al., 2020).",
+            "[límite] Movimiento PPG (Bent et al., 2020, npj Digital Medicine): el error óptico de muñeca crece ~+30 % en actividad física frente a reposo.",
+            "[límite] Fuerza (Zhang et al., 2020): el PPG óptico subestima el pulso en pesas (~−7 a −10+ bpm); en natación el error acuático alcanza 13 a >50 bpm (agua, brazada, vasoconstricción).",
+            "[límite] Pa:Hr exige esfuerzo continuo y terreno llano; el Bip 6 no tiene barómetro (y el GPS se elimina por privacidad), por lo que pendientes y tramos caminando sesgan la deriva.",
+            vo2_note,
         ],
         "calibration": {
             "rhr_real_mean": rhr_real_mean,
@@ -329,11 +361,12 @@ def build_algorithm_audit(
             "total_real_f": round(total_real_f, 1),
             "total_watch_cfg": round(total_watch_cfg, 1),
             "total_intervals_trimp": round(total_iv_trimp, 1),
+            "outdoor_runs_n": outdoor_runs_n,
         },
         "activities": act_comparisons,
     }
 
-    # 3) REGULARIDAD CIRCADIANA DEL SUEÑO: Windred et al. (2024)
+    # 3) SUEÑO: SEMANA VS FIN DE SEMANA (Depner 2019; Van Dongen 2003; Lamon 2021) + REGULARIDAD / SJL (Windred 2024; Wittmann 2006)
     sleep_rows = [d for d in daily_series if isinstance(d.get("sleep_net_min"), (int, float)) and d["sleep_net_min"] > 0]
     sleep_mins = [float(d["sleep_net_min"]) for d in sleep_rows]
     sl_mean = _mean(sleep_mins)
@@ -352,43 +385,116 @@ def build_algorithm_audit(
         for d in sleep_rows
         if isinstance(d.get("sleep_start"), str) and "00:00" <= d["sleep_start"] < "06:00"
     ]
-    reg_proxy = None
-    if sl_sd is not None and sl_mean is not None:
-        pen_sd = min(65.0, (sl_sd / 150.0) * 65.0)
-        pen_short = (short_nights / max(1, len(sleep_mins))) * 35.0
-        reg_proxy = max(0, round(100.0 - pen_sd - pen_short))
+
+    # 3a) Separacion Semana (lun-vie) vs Fin de semana (sab-dom) — Depner et al. (2019)
+    wk_mins: list[float] = []
+    we_mins: list[float] = []
+    missing_wk_dates: list[str] = []
+    missing_we_dates: list[str] = []
+    for d in daily_series:
+        try:
+            iso_wd = date.fromisoformat(d["date"]).isoweekday()
+        except ValueError:
+            continue
+        sm = d.get("sleep_net_min")
+        if iso_wd <= 5:
+            if isinstance(sm, (int, float)) and sm > 0:
+                wk_mins.append(float(sm))
+            else:
+                missing_wk_dates.append(d["date"])
+        else:
+            if isinstance(sm, (int, float)) and sm > 0:
+                we_mins.append(float(sm))
+            else:
+                missing_we_dates.append(d["date"])
+
+    wk_mean = _mean(wk_mins)
+    we_mean = _mean(we_mins)
+    rebound_delta = round(we_mean - wk_mean) if (wk_mean is not None and we_mean is not None) else None
+    wk_deficit_vs_7h = round(sum(max(0.0, 420.0 - m) for m in wk_mins)) if wk_mins else 0
+
+    # 3b) Regularidad horaria y Social Jetlag (solo sobre noches con horarios BioSync)
+    wk_mids: list[float] = []
+    we_mids: list[float] = []
+    wk_durs_bio: list[float] = []
+    we_durs_bio: list[float] = []
+    for d in sleep_rows:
+        s_rel = d.get("sleep_start_rel_min")
+        e_rel = d.get("sleep_end_rel_min")
+        if not isinstance(s_rel, (int, float)) or not isinstance(e_rel, (int, float)):
+            continue
+        try:
+            iso_wd = date.fromisoformat(d["date"]).isoweekday()
+        except ValueError:
+            continue
+        mid = (float(s_rel) + float(e_rel)) / 2.0
+        dur = float(e_rel) - float(s_rel)
+        if iso_wd <= 5:
+            wk_mids.append(mid)
+            wk_durs_bio.append(dur)
+        else:
+            we_mids.append(mid)
+            we_durs_bio.append(dur)
+
+    n_wk_bio = len(wk_mids)
+    n_we_bio = len(we_mids)
+    sjl_min: int | None = None
+    msf_sc_hhmm: str | None = None
+    msw_hhmm: str | None = None
+    msf_hhmm: str | None = None
+    if n_wk_bio >= 3 and n_we_bio >= 2:
+        msw = _mean(wk_mids)
+        msf = _mean(we_mids)
+        sd_w = _mean(wk_durs_bio) or 0.0
+        sd_f = _mean(we_durs_bio) or 0.0
+        sd_week = (5.0 * sd_w + 2.0 * sd_f) / 7.0
+        assert msw is not None and msf is not None
+        msf_sc = msf - 0.5 * (sd_f - sd_week) if sd_f > sd_w else msf
+        sjl_min = round(abs(msf - msw))
+        msw_hhmm = _fmt_hhmm_rel(msw)
+        msf_hhmm = _fmt_hhmm_rel(msf)
+        msf_sc_hhmm = _fmt_hhmm_rel(msf_sc)
+        sjl_status = f"SJL {sjl_min // 60}h {sjl_min % 60:02d}m (MSW {msw_hhmm} · MSF {msf_hhmm} · MSFsc {msf_sc_hhmm})"
+    else:
+        sjl_status = f"Pendiente (se requieren ≥3 noches lun–vie y ≥2 sáb–dom con BioSync; actual: {n_wk_bio} lun–vie, {n_we_bio} sáb–dom)"
+
+    wk_txt = f"{int(wk_mean)//60}h {int(wk_mean)%60:02d}m (n={len(wk_mins)})" if wk_mean is not None else "—"
+    we_txt = f"{int(we_mean)//60}h {int(we_mean)%60:02d}m (n={len(we_mins)})" if we_mean is not None else "—"
+    reb_txt = (
+        f"{'+' if rebound_delta >= 0 else '−'}{abs(rebound_delta)//60}h {abs(rebound_delta)%60:02d}m"
+        if rebound_delta is not None
+        else "—"
+    )
 
     sleep_algo = {
         "id": "sleep_regularity",
-        "title": "Regularidad del sueño (Windred 2024) vs Puntaje Zepp*",
-        "verdict_vs_watch": "Detecta irregularidad que Zepp oculta",
-        "verdict_level": "warn" if (sl_sd and sl_sd > 75) else "ok",
-        "paper": "Windred et al. (2024, Sleep · UK Biobank n=60.977) · Phillips et al. (2017, SRI)",
-        "formula": "SD de duración nocturna, amplitud máx−mín, saltos entre noches consecutivas y hora de inicio",
+        "title": "Sueño: Rebote semanal y Regularidad (Depner 2019 · Windred 2024)",
+        "verdict_vs_watch": "Expone déficit lun–vie y desfase que Zepp* oculta",
+        "verdict_level": "warn" if (sl_sd and sl_sd > 75) or (rebound_delta and rebound_delta > 90) else "ok",
+        "paper": "Depner et al. (2019, Current Biology) · Van Dongen et al. (2003, SLEEP) · Lamon et al. (2021, Physiol. Rep.) · Windred et al. (2024, Sleep) · Wittmann (2006) / Roenneberg (2012, SJL)",
+        "formula": "Media lun–vie vs sáb–dom, déficit acumulado <7 h, SD/amplitud de duración y SJL = |MSF − MSW| (solo si n_wk≥3 y n_we≥2 BioSync)",
         "watch_side": {
             "name": "Zepp sleepScore* (noche aislada)",
             "value": f"Últimas {min(3, len(sl_scores))} noches: {round(sl_score_last3, 1) if sl_score_last3 else '—'}* / 100",
-            "problem": "Evalúa cada noche por separado: un fin de semana largo puntúa alto aunque la semana tenga fuerte oscilación horaria.",
+            "problem": "Puntúa cada noche de forma aislada: dormir largo el fin de semana eleva el puntaje aunque exista fuerte déficit entre semana e irregularidad horaria.",
         },
         "open_side": {
-            "name": "Regularidad semanal abierta",
-            "value": f"SD ±{round(sl_sd or 0)} min · Amplitud {int(sl_range or 0)} min ({int((sl_range or 0)//60)}h {int((sl_range or 0)%60):02d}m) · Proxy {reg_proxy if reg_proxy is not None else '—'}/100",
+            "name": "Análisis semanal separado (sin proxy /100)",
+            "value": f"Lun–vie {wk_txt} vs Sáb–dom {we_txt} (rebote {reb_txt}) · SD ±{round(sl_sd or 0)} min",
             "feedback": (
-                f"En {len(sleep_mins)} noches medidas, tu duración oscila de {int(sl_min or 0)//60}h {int(sl_min or 0)%60:02d}m "
-                f"a {int(sl_max or 0)//60}h {int(sl_max or 0)%60:02d}m (SD ±{round(sl_sd or 0)} min, {short_nights} noches <7 h, "
-                f"salto medio {avg_jump if avg_jump is not None else '—'} min). "
-                + (
-                    f"Noches iniciadas tras medianoche: {', '.join(late_beds)}. "
-                    if late_beds
-                    else ""
-                )
-                + "La cohorte de Windred (2024) muestra que estabilizar horario diario aporta más beneficio que compensar solo un día."
+                f"[medido] Lun–vie: {wk_txt} (déficit acumulado vs 7 h: {wk_deficit_vs_7h//60}h {wk_deficit_vs_7h%60:02d}m"
+                + (f"; falta noche MNAR: {', '.join(missing_wk_dates)}" if missing_wk_dates else "")
+                + f"). Sáb–dom: {we_txt} (rebote {reb_txt}). "
+                f"Amplitud total: {int(sl_min or 0)//60}h {int(sl_min or 0)%60:02d}m–{int(sl_max or 0)//60}h {int(sl_max or 0)%60:02d}m (SD ±{round(sl_sd or 0)} min, {short_nights} noches <7 h). "
+                f"Social Jetlag: {sjl_status}."
             ),
         },
         "audit_checks": [
-            f"[medido] n={len(sleep_mins)} noches netas; n={len(late_beds)} con inicio tras las 00:00.",
-            "[límite] Índice proxy de regularidad; el SRI estricto requiere ≥14 noches con matriz sueño/vigilia minuto a minuto.",
-            "[límite hardware] Las fases Profundo/REM/Ligero no pueden reclasificarse por software sin EEG o PPG crudo.",
+            f"[medido] Separación Depner (2019): lun–vie n={len(wk_mins)} ({wk_txt}) vs sáb–dom n={len(we_mins)} ({we_txt}), rebote {reb_txt}; recuperar el fin de semana no revierte del todo la pérdida de sensibilidad a la insulina ni el desfase metabólico.",
+            "[límite percepción] Van Dongen et al. (2003, SLEEP): tras varias noches de 4–6 h, la somnolencia subjetiva se estanca aunque el rendimiento cognitivo sigue cayendo — contrasta siempre con tu sensación matutina en el diario.",
+            "[límite anabólico] Lamon et al. (2021, Physiol. Rep.): midió privación TOTAL de 1 noche (−18 % síntesis proteica muscular, +21 % cortisol, −24 % testosterona); úsalo como señal de dirección anabólica, no como magnitud exacta para noches de ~5 h.",
+            f"[límite SJL/SRI] Social Jetlag (Wittmann 2006 / Roenneberg 2012): {sjl_status}. El SRI estricto de Windred (2024, UK Biobank n=60.977, edad media ~62 años) requiere matriz minuto a minuto ≥14 noches.",
+            "[límite hardware] Las fases Profundo*/REM*/Ligero* son estimaciones PPG+acelerómetro sin validación PSG publicada del Bip 6.",
         ],
         "stats": {
             "nights": len(sleep_mins),
@@ -398,11 +504,29 @@ def build_algorithm_audit(
             "avg_jump_min": avg_jump,
             "short_nights": short_nights,
             "late_bedtimes": late_beds,
-            "regularity_proxy": reg_proxy,
+            "weekday_vs_weekend": {
+                "n_wk": len(wk_mins),
+                "wk_mean_min": round(wk_mean) if wk_mean is not None else None,
+                "wk_deficit_vs_7h_min": wk_deficit_vs_7h,
+                "missing_wk_dates": missing_wk_dates,
+                "n_we": len(we_mins),
+                "we_mean_min": round(we_mean) if we_mean is not None else None,
+                "missing_we_dates": missing_we_dates,
+                "rebound_delta_min": rebound_delta,
+            },
+            "regularity_and_sjl": {
+                "n_wk_biosync": n_wk_bio,
+                "n_we_biosync": n_we_bio,
+                "msw_hhmm": msw_hhmm,
+                "msf_hhmm": msf_hhmm,
+                "msf_sc_hhmm": msf_sc_hhmm,
+                "social_jetlag_min": sjl_min,
+                "social_jetlag_status": sjl_status,
+            },
         },
     }
 
-    # 4) AUDITORIA DE CALIDAD DE SENAL Y LIMITES FISICOS
+    # 4) AUDITORIA DE CALIDAD DE SENAL, HARDWARE REAL Y SEMAFORO DE FIABILIDAD
     partial_stress_days = [
         f"{d['date']} ({d['stress_avg']}* en {d['stress_valid_hours']}h)"
         for d in daily_series
@@ -414,38 +538,76 @@ def build_algorithm_audit(
         if lt90_pts[i]["ts"] - lt90_pts[i - 1]["ts"] <= 900:
             clustered_lt90 += 1
     spo2_sleep_days = [d for d in daily_series if d.get("spo2_sleep")]
-    clean_recent_spo2 = sum(1 for d in spo2_sleep_days[-2:] if (d["spo2_sleep"].get("lt90") or 0) == 0)
+    clean_recent_spo2 = sum(1 for d in spo2_sleep_days[-2:] if (d["spo2_sleep"].get("lt90_clustered_pairs") or 0) == 0)
 
     aligned_days = sum(1 for d in daily_series if d.get("hr_aligned") is True)
     shifted_days = sum(1 for d in daily_series if d.get("hr_aligned") is False)
     total_bio_days = aligned_days + shifted_days
 
+    missing_sleep_dates = [d["date"] for d in daily_series if not d.get("sleep_net_min")]
+    active_biases = [
+        f"Muestra corta (n={len(hrv_rows)} HRV, n={len(sleep_mins)} sueño < 14 noches): SWC y tendencias aún en calibración.",
+        "Arranque en frío de CTL/ATL en Intervals.icu: los primeros 14–42 días subestiman fitness crónico real.",
+        f"Datos faltantes no aleatorios (MNAR): {len(missing_sleep_dates)} día(s) sin sueño ({', '.join(missing_sleep_dates) or 'ninguno'}) y {len(partial_stress_days)} día(s) con estrés parcial <16 h.",
+        "Extrapolación de estudios: UK Biobank (Windred, edad media ~62 años), cohorte observacional WHOOP (Leota), laboratorio corto (Depner/Lamon) y ausencia de validación PSG publicada para Amazfit Bip 6.",
+        "Factores no medidos automáticamente: cena tardía, hidratación, estrés mental, temperatura ambiente y cafeína/pre-entreno si no se anotan en el diario.",
+        "Anti-ortosomnia (Baron et al., JCSM 2017): evitar obsesionarse con porcentajes diarios de fases ópticas estimadas; prioriza regularidad horaria y bienestar subjetivo.",
+    ]
+
+    reliability_and_biases = {
+        "hardware_spec": "Amazfit Bip 6 · Sensor óptico BioTracker 6.0 PPG (5PD+2LED) · Sin ECG, sin barómetro, sin temperatura cutánea y sin EDA.",
+        "oximetry_standard": "ISO 80601-2-61 / AASM (Arms ≤ 3,5–4 %, promediado ≤ 3 s en PSG frente a suavizado de muñeca): la SpO₂ del reloj sirve solo como tendencia basal, nunca para diagnosticar o descartar apnea.",
+        "semaphore": {
+            "alta": [
+                "Duración total de sueño",
+                "Horarios de inicio/fin en noches BioSync",
+                "FC reposo nocturna (rHR)",
+                "Media móvil 7d de HRV (con n ≥ 14)",
+                "FC en carrera continua estacionaria",
+                "PAI 7d* (como dosis cardiovascular poblacional)",
+            ],
+            "media": [
+                "Fases ópticas estimadas* (Profundo*/REM*/Ligero*)",
+                "VO₂Max* (error individual >10 % MAPE)",
+                "Pa:Hr sin barómetro ni altimetría GPS",
+            ],
+            "baja": [
+                "FC óptica en pesas (−7 a −10+ bpm)",
+                "FC óptica en natación (13 a >50 bpm)",
+                "SpO₂ puntual aislada <95 % sin clúster",
+                "HRV de 1 sola noche (ruido ~10–12 %)",
+                "Estrés* en días parciales (<16 h, sesgo MNAR)",
+            ],
+        },
+        "active_biases": active_biases,
+    }
+
     quality_algo = {
         "id": "signal_quality",
-        "title": "Auditoría de señal, sesgos y techo de hardware",
-        "verdict_vs_watch": "Evita falsas alarmas del reloj",
+        "title": "Auditoría de señal, hardware Bip 6 y sesgos",
+        "verdict_vs_watch": "Evita falsas alarmas y delimita el hardware",
         "verdict_level": "info",
-        "paper": "Audit local MNAR (estrés) · Agrupación temporal SpO₂ · Validación 1:1 heart_rate.today",
-        "formula": "Filtro de días parciales (<16 h), detección de clústeres SpO₂ (<90 % en ≤15 min) y verificación índice=minuto",
+        "paper": "Hardware BioTracker 6.0 (5PD+2LED) · ISO 80601-2-61 / AASM (SpO₂) · Baron et al. (2017, JCSM) · Auditoría MNAR y 1:1",
+        "formula": "Filtro MNAR (<16 h), clústeres SpO₂ (<90 % en ≤15 min), alineación 1:1 heart_rate.today y semáforo de fiabilidad",
         "watch_side": {
-            "name": "Resumen estándar de Zepp",
-            "value": f"Días estrés parcial sin aviso: {len(partial_stress_days)} · Días HR corridos: {shifted_days}",
-            "problem": "Zepp reporta promedios diarios de estrés sin advertir horas nocturnas faltantes (sesgo MNAR) y omite minutos en heart_rate.today sin timestamp.",
+            "name": "Resumen estándar de Zepp*",
+            "value": f"Estrés parcial sin aviso: {len(partial_stress_days)} · Días HR corridos: {shifted_days}",
+            "problem": "No advierte horas faltantes en estrés (MNAR), omite minutos en heart_rate.today sin timestamp y presenta fases/SpO₂ sin declarar incertidumbre del PPG de muñeca.",
         },
         "open_side": {
             "name": "Control de calidad local",
-            "value": f"HR alineado 1:1 en {aligned_days}/{total_bio_days} snapshots · SpO₂ <90 %: {len(lt90_pts)} pts ({clustered_lt90} par consecutivo)",
+            "value": f"HR 1:1 en {aligned_days}/{total_bio_days} snaps · SpO₂ <90 %: {len(lt90_pts)} pts ({clustered_lt90} par consecutivo)",
             "feedback": (
-                f"Días parciales detectados en estrés: {', '.join(partial_stress_days) or 'ninguno'}. "
-                f"En SpO₂ nocturno, {clean_recent_spo2} de las últimas {min(2, len(spo2_sleep_days))} noches registraron 0 caídas <90 % "
-                f"(clústeres consecutivos totales en ventana: {clustered_lt90}). "
-                "Frecuencia respiratoria: no exportada por el reloj ni por el puente actual (null)."
+                f"[medido] Estrés parcial (<16 h): {', '.join(partial_stress_days) or 'ninguno'}. "
+                f"En SpO₂ nocturno, {clean_recent_spo2}/{min(2, len(spo2_sleep_days))} últimas noches tuvieron 0 pares consecutivos <90 %. "
+                "Hardware Bip 6: BioTracker 6.0 PPG (5PD+2LED), sin ECG, sin barómetro, sin temperatura cutánea, sin EDA y sin frecuencia respiratoria exportada (null)."
             ),
         },
         "audit_checks": [
-            "[honestidad] Sí superamos al Bip 6 en: TRIMP calibrado, Pa:Hr, SWC de HRV, regularidad del sueño y detección de sesgos.",
-            "[honestidad] NO superamos al Bip 6 en: fases REM/Profundo crudas, latido a latido (sin PPG/RR crudo) ni frecuencia respiratoria.",
-            "[hardware] Para mayor precisión futura: banda de pecho en fuerza/trote y oxímetro de dedo si reaparecen caídas <90 %.",
+            "[hardware] Amazfit Bip 6: BioTracker 6.0 PPG (5PD+2LED); sin ECG, sin barómetro, sin temperatura cutánea y sin EDA.",
+            "[estándar] Oximetría ISO 80601-2-61 / AASM (Arms ≤ 3,5–4 %, promediado ≤ 3 s en PSG vs suavizado de muñeca): SpO₂ es solo tendencia basal, nunca diagnóstico de apnea.",
+            "[honestidad] Sí mejoramos al reloj en: Banister calibrado, control de estacionariedad Pa:Hr, SWC de HRV, separación lun–vie vs sáb–dom y detección de sesgos MNAR.",
+            "[honestidad] NO podemos mejorar sin hardware externo: fases EEG, FC precisa en fuerza/agua (requiere banda de pecho), altimetría ni frecuencia respiratoria (null).",
         ],
         "stats": {
             "partial_stress_days": partial_stress_days,
@@ -455,9 +617,11 @@ def build_algorithm_audit(
             "hr_shifted_days": shifted_days,
             "respiration_available": False,
         },
+        "reliability_and_biases": reliability_and_biases,
     }
 
     return {
-        "methodology": "Cada algoritmo abierto usa fórmulas publicadas reproducibles sobre tus JSON crudos locales y cuantifica cuándo mejora o no puede mejorar al firmware cerrado del Amazfit Bip 6.",
+        "methodology": "Separa [medido], [algoritmo validado], [heurística local no validada] y [límite de muestra/sensor] sobre tus JSON locales sin GPS.",
+        "reliability_and_biases": reliability_and_biases,
         "algorithms": [load_algo, autonomic_algo, sleep_algo, quality_algo],
     }

@@ -96,18 +96,22 @@
               <article class="obs-card obs-ring-stage" id="obs-ring-stage">
                 <div class="obs-ring-top">
                   <span id="selected-day-badge" class="obs-chip obs-chip-muted">—</span>
-                  <span id="verdict-status-badge" class="obs-chip obs-chip-warn">Evaluando…</span>
+                  <div class="inline-pills">
+                    <span id="verdict-provisional-badge" class="obs-chip obs-chip-warn" hidden>Provisional: HRV pendiente</span>
+                    <span id="verdict-status-badge" class="obs-chip obs-chip-warn">Evaluando…</span>
+                  </div>
                 </div>
 
                 <div id="verdict-gauge" class="obs-gauge-wrap"></div>
 
                 <div class="obs-ring-copy">
+                  <span id="verdict-heuristic-note" class="obs-heuristic-caption">Índice heurístico local (pesos no validados clínicamente)</span>
                   <h1 id="verdict-status-label" class="obs-ring-title">—</h1>
                   <p id="verdict-short-line" class="obs-ring-sub">—</p>
                 </div>
 
                 <details class="obs-disclosure">
-                  <summary>Fórmula transparente del índice local</summary>
+                  <summary>Fórmula transparente (heurística local no validada)</summary>
                   <p id="verdict-formula-note" class="obs-formula-text"></p>
                 </details>
               </article>
@@ -184,6 +188,9 @@
               </div>
             </div>
 
+            <!-- Alertas cronobiológicas activas (Leota 2025 <4 h · Gardiner 2023 cafeína) -->
+            <div id="cross-timing-alerts" class="obs-timing-alerts" hidden></div>
+
             <!-- Comparativa Post-Trote vs Post-Pesas/Otros vs Post-Descanso -->
             <section aria-labelledby="cross-heading" class="obs-section">
               <div class="obs-section-head">
@@ -209,7 +216,7 @@
                         <th scope="col">rHR (Δ)</th>
                         <th scope="col">Pulso noche</th>
                         <th scope="col">HRV</th>
-                        <th scope="col">SpO₂ mín</th>
+                        <th scope="col">SpO₂ med/p05</th>
                         <th scope="col">Resp.</th>
                         <th scope="col">Lectura</th>
                       </tr>
@@ -263,11 +270,12 @@
               <article class="obs-card">
                 <header class="obs-card-header">
                   <div>
-                    <h3>Fases frente a rangos adultos (PSG)</h3>
-                    <p class="obs-muted">Zona verde = referencia típica adulta · punto = tu noche</p>
+                    <h3>Fases ópticas estimadas* (referencia orientativa PSG)</h3>
+                    <p class="obs-muted">Zona verde = orientativo adulto PSG · sin validación PSG publicada del Bip 6</p>
                   </div>
                 </header>
                 <div id="sleep-meters" class="meters-list"></div>
+                <p id="sleep-anti-ortho" class="obs-muted"></p>
               </article>
 
               <article class="obs-card">
@@ -464,6 +472,11 @@
                       <summary>Auditoría de validez y límites de hardware</summary>
                       <ul id="algo-audit-list" class="clean-list"></ul>
                     </details>
+
+                    <details id="reliability-box" class="obs-disclosure">
+                      <summary>Semáforo de fiabilidad (Alta / Media / Baja), hardware Bip 6 y sesgos activos</summary>
+                      <div id="reliability-content" class="obs-reliability-wrap"></div>
+                    </details>
                   </div>
                 </div>
               </article>
@@ -647,7 +660,7 @@
 
     <footer class="obs-footer">
       <p>
-        <strong>Rigor y privacidad:</strong> los valores con <code>*</code> provienen del firmware cerrado del reloj o Intervals.icu. Los algoritmos abiertos (Banister 1991, Plews 2012/2014, Buchheit 2014, Windred 2024) corren localmente sobre JSON sin GPS ni nube externa. La frecuencia respiratoria no es exportada por el reloj actual. No es un dispositivo médico.
+        <strong>Niveles de evidencia y rigor:</strong> <code>[medido]</code> directo del reloj/Intervals sin GPS · <code>*</code> firmware cerrado del Amazfit Bip 6 (BioTracker 6.0 PPG 5PD+2LED; sin ECG, sin barómetro, sin temp. cutánea, sin EDA) · <code>[algoritmo validado]</code> Banister (1991), Friel/Coyle (Pa:Hr), Plews (2012/2014), Buchheit (2014), Manresa-Rocamora (2021), Depner (2019), Van Dongen (2003), Lamon (2021), Windred (2024), Wittmann (2006)/Roenneberg (2012), Leota (Nat. Commun. 2025), Gardiner (2023), Bent (2020), Zhang (2020), INTERLIVE/Molina-Garcia (2022), Miller (2022), Schyvens (2024/2025), ISO 80601-2-61/AASM y Baron (JCSM 2017, anti-ortosomnia) · <code>[heurística local]</code> índice compuesto de pesos no validados clínicamente. Respiración nocturna = <code>null</code>. No es un dispositivo médico.
       </p>
     </footer>
 

@@ -44,14 +44,34 @@ flowchart LR
 
 ---
 
-## Algoritmos abiertos implementados y auditados
+## Algoritmos abiertos y reglas científicas auditadas
 
-| Módulo | Algoritmo y referencia primaria | Qué calcula y por qué mejora al firmware cerrado (`*`) | Límites honestos documentados |
+| Módulo | Referencias primarias | Qué aporta frente al firmware cerrado (`*`) | Límites honestos declarados |
 |---|---|---|---|
-| **Carga interna** | **Banister TRIMPexp (1991)** + **Desacople aeróbico `Pa:Hr`** (Friel / Coyle) | Integra segundo a segundo `Σ (Δt/60) · ΔHR · Y · exp(k·ΔHR)` usando tu `rHR` real medida y `HRmax` observado (constantes seleccionables `k=1,92 / Y=0,64` o `k=1,67 / Y=0,86`), cuantificando el sesgo porcentual de las zonas por defecto del reloj. `Pa:Hr = (EF₁ − EF₂) / EF₁` mide deriva aeróbica en carrera (`<5 %` estable). | `HRmax` es pico de campo observado, no prueba máxima de laboratorio. En fuerza (`WeightTraining`), el sensor PPG de muñeca tiende a subestimar el pulso (~−7 bpm; Zhang et al., 2020). |
-| **Recuperación autonómica** | **Plews et al. (2012, 2014)** + **Buchheit (2014)** | Calcula `ln(rMSSD)`, coeficiente de variación (`CV`), banda de cambio mínimo útil `SWC = ±0,5·SD` y relación `ln(rMSSD) / RR_s` para separar señal real de ruido diario. | Banda `SWC` marcada como provisional mientras `n < 14` noches; requiere al menos `3` noches/semana con HRV sincronizado. |
-| **Regularidad del sueño** | **Windred et al. (2024, Sleep)** · inspirado en SRI (Phillips 2017) | Mide desviación estándar (`SD`) de duración nocturna, amplitud máx−mín, saltos entre noches consecutivas e inicios tras medianoche, exponiendo irregularidad que el puntaje nocturno aislado (`sleepScore*`) oculta. | Es un índice proxy semanal hasta acumular `≥14` noches minuto a minuto. Las fases Profundo/REM/Ligero dependen de PPG + acelerómetro (no EEG). |
-| **Calidad de señal** | **Filtro MNAR + Clústeres SpO₂ + Auditoría 1:1** | Marca días parciales de estrés (`<16 h` válidas, sesgo MNAR), separa caídas aisladas de `SpO₂ < 90 %` frente a clústeres consecutivos (`≤15 min`) y verifica si `heart_rate.today` omitió minutos sin marca temporal. | La **frecuencia respiratoria nocturna** figura como `null` en Intervals.icu y no la expone la API actual del reloj; la interfaz siempre la muestra como `Sin dato exportado (null)` sin interpolar. |
+| **Carga interna y Pa:Hr** | **Banister (1991)** · **Friel/Coyle** · **Bent et al. (2020, npj Digital Med.)** · **Zhang et al. (2020)** · **INTERLIVE / Molina-Garcia et al. (2022)** | Integra `TRIMPexp` a `~1 Hz` con tu `rHR` real y `HRmax` observado (constantes `k=1,92` o `k=1,67`), cuantificando el sesgo de las zonas por defecto del reloj. Evalúa `Pa:Hr` con detector de caminata no estacionaria (`>25 %` en `0,5–1,8 m/s`). | `Pa:Hr` se sesga sin barómetro ni GPS; PPG óptico aumenta error `+30 %` en movimiento, subestima pesas (`−7 a −10+ bpm`) y falla en agua (`13 a >50 bpm`). `VO₂Max*` tiene MAPE individual `>10 %`. |
+| **Recuperación autonómica** | **Plews et al. (2012, 2014)** · **Buchheit (2014)** · **Manresa-Rocamora et al. (2021, IJERPH)** · **Nauman / HUNT (`PAI*`)** | Calcula `ln(rMSSD)`, `CV`, banda `SWC = ±0,5·SD` y `ln(rMSSD)/RR_s` separando señal real de ruido diario. | Ruido diario `~10–12 %` en `rMSSD` (no decidir por 1 noche; base madura desde `n ≥ 14–30`). `PAI* ≥ 100` es dosis cardiovascular poblacional, no fatiga muscular aguda. |
+| **Sueño y cronobiología** | **Depner et al. (2019, Curr. Biol.)** · **Van Dongen (2003)** · **Lamon (2021)** · **Windred (2024)** · **Wittmann (2006) / Roenneberg (2012)** · **Leota et al. (Nat. Commun. abr 2025)** · **Gardiner et al. (Sleep Med. Rev. 2023)** | Separa sueño lun–vie vs sáb–dom (déficit acumulado y rebote sin proxy inventado `/100`), calcula *Social Jetlag* solo si `n_wk ≥ 3` y `n_we ≥ 2` BioSync, y dispara alertas por ejercicio intenso `<4 h` antes de dormir o cafeína `<8,8 h / <13,2 h`. | Fases ópticas `Profundo*/REM*/Ligero*` tienen precisión `50–75 %` (`κ=0,20–0,53`; Miller 2022; Schyvens 2024/2025) y no hay validación PSG publicada del Bip 6. Aviso anti-ortosomnia (**Baron et al., JCSM 2017**). |
+| **Calidad de señal y hardware** | **BioTracker 6.0 PPG (5PD+2LED)** · **ISO 80601-2-61 / AASM** | Semáforo de fiabilidad (Alta / Media / Baja), filtro MNAR en estrés (`<16 h`), `SpO₂` por mediana/p05 + clústeres `<90 %` (`≤15 min`) y verificación 1:1 de `heart_rate.today`. | El Bip 6 no tiene ECG, barómetro, temperatura cutánea ni EDA; la frecuencia respiratoria nocturna figura como `null`. `SpO₂` de muñeca es solo tendencia basal, nunca diagnóstico de apnea. |
+
+> **Separación de evidencia en toda la interfaz:** `[medido]` directo del reloj/Intervals · `*` algoritmo propietario del dispositivo · `[algoritmo validado]` fórmula publicada reproducible · `[heurística local]` índice orientativo con pesos no validados clínicamente (sin bono artificial por `SpO₂` normal) · `[límite]` muestra o sensor.
+
+---
+
+## Arquitectura de 2 repositorios (Plantilla pública + Nube privada)
+
+Este proyecto está diseñado para usarse con dos repositorios separados y aislados:
+
+1. **Plantilla pública (`bip6-health-sync`)**: código fuente, panel HTML/CSS/JS, algoritmos abiertos y pruebas con fixtures sintéticos (`0` datos reales, `0` credenciales).
+2. **Nube privada personal (ej. `bip6-health-data`, repositorio privado)**: almacena únicamente tus archivos biométricos sin GPS (`data/`), nunca tu archivo `.env` ni tus claves API.
+
+Para respaldar o restaurar tus datos locales hacia tu repositorio privado:
+```bash
+# Respaldar data/ local (aplicando strip_gps() y excluyendo .env) hacia ../bip6-health-data
+python3 tools/sync_cloud_data.py --vault-dir ../bip6-health-data --push
+
+# Restaurar en otro equipo Linux desde tu repositorio privado
+python3 tools/sync_cloud_data.py --vault-dir ../bip6-health-data --pull
+```
 
 ---
 

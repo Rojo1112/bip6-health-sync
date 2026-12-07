@@ -25,6 +25,31 @@ from dashboard.algorithms import build_algorithm_audit  # noqa: E402
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 TIME_HHMM_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+NON_STIM_NEGATION_RE = re.compile(
+    r"\b(?:sin\s+cafe[ií]na|libre\s+de\s+cafe[ií]na|descafeinad[oa]?|decaf|stim[\s-]?free|non[\s-]?stim)\b",
+    re.IGNORECASE,
+)
+NON_STIM_SUPP_RE = re.compile(
+    r"\b(?:creatina|creatine|electrolit\w*|agua|sal|beta[\s-]?alanina|citrulina|prote[ií]na|whey|bcaa|magnesio|taurina)\b",
+    re.IGNORECASE,
+)
+STIM_POS_RE = re.compile(
+    r"\b(?:cafe[ií]na|caf[eé]|espresso|tinto|pre[\s-]?entreno|preworkout|red\s*bull|monster|guaran[aá]|energizante|t[eé]\s+(?:verde|negro)|mate)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_caffeine_intake(pre_txt: str) -> bool:
+    """True si el texto del diario sugiere ingesta con cafeina/estimulantes."""
+    ignore_pre = {"", "ninguno", "ninguna", "no", "nada", "sin", "none", "-"}
+    pre_low = pre_txt.strip().lower()
+    if pre_low in ignore_pre:
+        return False
+    if NON_STIM_NEGATION_RE.search(pre_low):
+        return False
+    if NON_STIM_SUPP_RE.search(pre_low) and not STIM_POS_RE.search(pre_low):
+        return False
+    return True
 
 
 def _read_json(path: Path) -> Any:
@@ -1547,7 +1572,12 @@ def _build_cross_analysis(
             continue
         act_end_dt = start_dt + timedelta(seconds=elap_s)
         try:
-            night_date_str = (start_dt.date() + timedelta(days=1)).isoformat()
+            # Si la actividad empieza de madrugada (00:00-05:59), pertenece a la noche que termina ese mismo dia.
+            night_date_str = (
+                start_dt.date().isoformat()
+                if start_dt.hour < 6
+                else (start_dt.date() + timedelta(days=1)).isoformat()
+            )
         except ValueError:
             continue
         sleep_start_dt = _sleep_start_dt_for_night_ending(night_date_str)
@@ -1604,24 +1634,60 @@ def _build_cross_analysis(
 
     # 5) Regla Cafeína / Pre-entreno (Gardiner et al., Sleep Medicine Reviews 2023, 24 estudios)
     caffeine_alerts: list[dict[str, Any]] = []
-    ignore_pre = {"", "ninguno", "ninguna", "no", "nada", "sin", "none", "-"}
+    latest_series_date = daily_series[-1]["date"] if daily_series else None
     for d in daily_series:
         j = d.get("journal")
         if not isinstance(j, dict):
             continue
         pre_txt = str(j.get("preworkout") or "").strip()
         pre_time = str(j.get("preworkout_time") or "").strip()
-        if pre_txt.lower() in ignore_pre or not TIME_HHMM_RE.match(pre_time):
+        if not TIME_HHMM_RE.match(pre_time) or not _is_caffeine_intake(pre_txt):
             continue
         try:
             d_day = date.fromisoformat(d["date"])
             hh, mm = (int(x) for x in pre_time.split(":"))
             intake_dt = datetime(d_day.year, d_day.month, d_day.day, hh, mm)
-            night_date_str = (d_day + timedelta(days=1)).isoformat()
+            night_date_str = d_day.isoformat() if hh < 6 else (d_day + timedelta(days=1)).isoformat()
         except ValueError:
             continue
         sleep_start_dt = _sleep_start_dt_for_night_ending(night_date_str)
         if sleep_start_dt is None:
+            # Aviso preventivo para hoy antes de dormir si se registró ingesta de cafeína/pre-entreno.
+            if d["date"] == latest_series_date:
+                cut_coffee_dt = intake_dt + timedelta(hours=8.8)
+                cut_high_dt = intake_dt + timedelta(hours=13.2)
+                cut_coffee = cut_coffee_dt.strftime("%H:%M") + (
+                    " (+1d)" if cut_coffee_dt.date() > intake_dt.date() else ""
+                )
+                cut_high = cut_high_dt.strftime("%H:%M") + (
+                    " (+1d)" if cut_high_dt.date() > intake_dt.date() else ""
+                )
+                if intake_dt.hour >= 13:
+                    prev_lvl = "warn"
+                elif intake_dt.hour >= 9:
+                    prev_lvl = "info"
+                else:
+                    prev_lvl = "ok"
+                caffeine_alerts.append(
+                    {
+                        "date": d["date"],
+                        "night_date": night_date_str,
+                        "preworkout": pre_txt,
+                        "preworkout_time": pre_time,
+                        "sleep_start_hhmm": None,
+                        "gap_hours": None,
+                        "preventive": True,
+                        "badge_label": f"Ingesta {pre_time} · corte ≥{cut_coffee} (café) / ≥{cut_high} (alto)",
+                        "level": prev_lvl,
+                        "threshold_note": f"Preventivo hoy: ≥8,8 h ({cut_coffee}) café ~107 mg · ≥13,2 h ({cut_high}) dosis alta ~217,5 mg",
+                        "summary": (
+                            f"{d['date']} {pre_time} ({pre_txt}, asumiendo cafeína/estimulantes): "
+                            f"para evitar recorte de sueño según Gardiner et al. (2023, 24 estudios), el margen de referencia es "
+                            f"≥8,8 h (desde {cut_coffee}, café ~107 mg) y ≥13,2 h (desde {cut_high}, pre-entreno ~217,5 mg). "
+                            "Si duermes antes, vigila latencia, sueño profundo y rHR de mañana (semivida individual 2–10 h)."
+                        ),
+                    }
+                )
             continue
         gap_h = round((sleep_start_dt - intake_dt).total_seconds() / 3600.0, 2)
         if gap_h < 0 or gap_h > 24:
@@ -1644,18 +1710,28 @@ def _build_cross_analysis(
                 "preworkout_time": pre_time,
                 "sleep_start_hhmm": sleep_start_dt.strftime("%H:%M"),
                 "gap_hours": gap_h,
+                "preventive": False,
+                "badge_label": f"{gap_h:.1f} h antes de dormir",
                 "level": lvl,
                 "threshold_note": threshold_note,
                 "summary": (
-                    f"{d['date']} {pre_time} ({pre_txt}) → sueño {sleep_start_dt.strftime('%H:%M')} "
+                    f"{d['date']} {pre_time} ({pre_txt}, asumiendo cafeína/estimulantes) → sueño {sleep_start_dt.strftime('%H:%M')} "
                     f"(brecha {gap_h:.1f} h · {threshold_note}). Meta-análisis Gardiner 2023 (24 estudios): "
                     "efecto promedio −45 min sueño total, −11,4 min profundo, −7 % eficiencia; semivida individual varía 2–10 h."
                 ),
             }
         )
 
-    # 6) Foco especial en el último trote (Run / VirtualRun) y su noche posterior
-    latest_run = next((a for a in activities if a.get("type") in ("Run", "VirtualRun")), None)
+    # 6) Foco especial en el último trote sustancial (Run / VirtualRun >=10 min o >=1 km; fallback al más reciente)
+    run_acts = [a for a in activities if a.get("type") in ("Run", "VirtualRun")]
+    latest_run = next(
+        (
+            a
+            for a in run_acts
+            if (a.get("duration_s") or 0) >= 600 or (a.get("distance_m") or 0.0) >= 1000.0
+        ),
+        run_acts[0] if run_acts else None,
+    )
     running_focus: dict[str, Any] | None = None
     if latest_run:
         rcmp = cmp_by_id.get(str(latest_run["id"]), {})
@@ -1750,7 +1826,15 @@ def _build_executive_verdict(
         (a for a in (algorithm_audit.get("algorithms") or []) if a.get("id") == "sleep_regularity"),
         {},
     )
+    auto_algo = next(
+        (a for a in (algorithm_audit.get("algorithms") or []) if a.get("id") == "autonomic"),
+        {},
+    )
     sl_sd = (sleep_algo.get("stats") or {}).get("sd_min")
+    auto_stats = auto_algo.get("stats") or {}
+    hrv_timeline = auto_stats.get("timeline") or []
+    hrv_n = int(auto_stats.get("n") or 0)
+    hrv_mature = bool(auto_stats.get("baseline_mature"))
     late_alerts = cross_analysis.get("late_exercise_alerts") or []
     caf_alerts = cross_analysis.get("caffeine_alerts") or []
     hrv_pending = bool(sync_status.get("today_hrv_pending"))
@@ -1782,6 +1866,44 @@ def _build_executive_verdict(
             elif rd >= 4:
                 score -= 16
                 factors.append(f"rHR +{rd} bpm (−16)")
+
+        # HRV vs SWC previa (excluyendo el dia actual para evitar data leakage y sin bono por normalidad).
+        hrv_today = latest_m.get("hrv_rmssd") if latest_m.get("hrv_rmssd") is not None else latest_m.get("hrv")
+        latest_date = latest_m.get("date")
+        prior_lns = [
+            float(r["ln_rmssd"])
+            for r in hrv_timeline
+            if r.get("date") != latest_date and isinstance(r.get("ln_rmssd"), (int, float))
+        ]
+        if isinstance(hrv_today, (int, float)) and hrv_today > 0 and len(prior_lns) >= 3:
+            p_mu = sum(prior_lns) / len(prior_lns)
+            p_sd = math.sqrt(sum((x - p_mu) ** 2 for x in prior_lns) / (len(prior_lns) - 1))
+            p_swc = 0.5 * p_sd
+            p_lo_ms = round(math.exp(p_mu - p_swc), 1)
+            p_hi_ms = round(math.exp(p_mu + p_swc), 1)
+            if hrv_mature:
+                recent_7 = [
+                    float(r["ln_rmssd"])
+                    for r in hrv_timeline[-7:]
+                    if isinstance(r.get("ln_rmssd"), (int, float))
+                ]
+                ln_eval = sum(recent_7) / len(recent_7) if recent_7 else math.log(hrv_today)
+                eval_ms = round(math.exp(ln_eval), 1)
+                if ln_eval < p_mu - p_swc:
+                    score -= 8
+                    factors.append(f"HRV 7d {eval_ms} ms bajo SWC previa {p_lo_ms}–{p_hi_ms} (−8)")
+                else:
+                    factors.append(f"HRV 7d {eval_ms} ms en/sobre SWC previa {p_lo_ms}–{p_hi_ms} (0, sin bono)")
+            else:
+                if math.log(hrv_today) < p_mu - p_swc:
+                    score -= 4
+                    factors.append(
+                        f"HRV {hrv_today} ms bajo SWC previa {p_lo_ms}–{p_hi_ms} (−4; provisional n={hrv_n}<14)"
+                    )
+                else:
+                    factors.append(
+                        f"HRV {hrv_today} ms en/sobre SWC previa {p_lo_ms}–{p_hi_ms} (0; provisional n={hrv_n}<14, sin bono)"
+                    )
 
         # Sin bono por SpO2 normal (ausencia de alarma != extra de rendimiento); solo penaliza si hay cluster <90% o mediana <94%
         lt90_cl = latest_m.get("spo2_lt90_clustered") or 0
@@ -1849,12 +1971,13 @@ def _build_executive_verdict(
     # Tarjeta 2: Impacto del ultimo trote (con salvedad explicita no estacionario + sin barometro)
     rf = cross_analysis.get("running_focus")
     if rf:
-        rf_lvl = "warn" if (rf.get("next_night") or {}).get("rhr_delta", 0) >= 3 or rf.get("late_exercise_alert") else "ok"
+        rf_rhr_delta = (rf.get("next_night") or {}).get("rhr_delta")
+        rf_lvl = "warn" if (isinstance(rf_rhr_delta, (int, float)) and rf_rhr_delta >= 3) or rf.get("late_exercise_alert") else "ok"
         pahr_badge = (
             f"Pa:Hr {'+' if rf['pahr_pct'] >= 0 else ''}{rf['pahr_pct']} % "
             + (f"(no estacionario: {rf['pahr_walk_pct']} % caminata · sin barómetro)" if rf.get("pahr_non_stationary") else "(sin barómetro)")
             if rf.get("pahr_pct") is not None
-            else "Pa:Hr —"
+            else f"Pa:Hr N/A ({rf.get('pahr_caveat') or '<15 min'})"
         )
         run_card = {
             "id": "running_impact",
@@ -1912,7 +2035,7 @@ def _build_executive_verdict(
         "status_label": status_label,
         "late_exercise_alerts": late_alerts,
         "caffeine_alerts": caf_alerts,
-        "formula_note": "[heurística local no validada] Base 75 + sueño + ΔrHR + penalización SpO₂ (solo clústeres <90 % o mediana <94 %, sin bono por normalidad) + carga T-1 + regularidad: "
+        "formula_note": "[heurística local no validada] Base 75 + sueño + ΔrHR + HRV vs SWC + penalización SpO₂ (solo clústeres <90 % o mediana <94 %, sin bono por normalidad) + carga T-1 + regularidad: "
         + (", ".join(factors) if factors else "sin datos suficientes"),
         "cards": [
             {

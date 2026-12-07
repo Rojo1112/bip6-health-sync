@@ -19,8 +19,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from common_utils import GPS_BLOCKED_KEYS  # noqa: E402
-from dashboard.algorithms import _load_stream_map  # noqa: E402
-from dashboard.metrics import build_overview, load_activity_detail, save_journal_entry  # noqa: E402
+from dashboard.algorithms import _calc_pahr_decoupling, _load_stream_map  # noqa: E402
+from dashboard.metrics import _is_caffeine_intake, build_overview, load_activity_detail, save_journal_entry  # noqa: E402
 from dashboard.server import LocalDashboardServer, make_handler  # noqa: E402
 
 
@@ -402,6 +402,82 @@ class DashboardMetricsTests(unittest.TestCase):
                 save_journal_entry(ddir, {"date": "2025-05-04", "rpe": False})
             with self.assertRaises(ValueError):
                 save_journal_entry(ddir, {"date": "2025-05-04", "preworkout_time": "25:99"})
+
+    def test_caffeine_filter_preventive_pahr_short_and_hrv_swc(self) -> None:
+        # 1) Filtro de estimulantes: negaciones y suplementos no estimulantes no deben disparar alerta.
+        for non_stim in (
+            "Pre-entreno sin cafeína",
+            "Pre-entreno sin cafeina",
+            "Café descafeinado",
+            "Pre-entreno stim-free",
+            "1 scoop creatina",
+            "1 scoop whey + sal",
+            "Electrolitos y agua",
+            "ninguno",
+        ):
+            self.assertFalse(_is_caffeine_intake(non_stim), f"Falso positivo para: {non_stim}")
+        for stim in (
+            "Pre-entreno (~1 scoop completo)",
+            "Pre-entreno + creatina",
+            "Café cargado",
+            "Tinto doble",
+            "Espresso",
+        ):
+            self.assertTrue(_is_caffeine_intake(stim), f"Falso negativo para: {stim}")
+
+        # 2) Pa:Hr en sesiones <15 min (<900 muestras) devuelve pahr_pct = None.
+        short_pahr = _calc_pahr_decoupling([2.5] * 240, [145] * 120 + [162] * 120)
+        self.assertIsNotNone(short_pahr)
+        assert short_pahr is not None
+        self.assertIsNone(short_pahr["pahr_pct"])
+
+        # 3) Alerta preventiva de cafeína (10:30 -> info, 15:00 -> warn con +1d) + running_focus + HRV sin bono.
+        with tempfile.TemporaryDirectory() as tmp:
+            ddir = Path(tmp)
+            _build_synthetic_data_dir(ddir)
+
+            # Inyectar un trote virtual corto mas reciente que no debe desplazar syn_run_01 (5 km)
+            acts_p = ddir / "intervals_activities.json"
+            acts = json.loads(acts_p.read_text(encoding="utf-8"))
+            acts["items"].insert(
+                0,
+                {
+                    "id": "syn_vrun_short",
+                    "start_date_local": "2025-05-04T09:00:00",
+                    "type": "VirtualRun",
+                    "name": "Trote corto 3 min",
+                    "moving_time": 200,
+                    "elapsed_time": 200,
+                    "distance": 230.0,
+                    "average_heartrate": 140,
+                    "max_heartrate": 160,
+                    "icu_training_load": 3.0,
+                },
+            )
+            acts_p.write_text(json.dumps(acts), encoding="utf-8")
+
+            # Agregar HRV normal hoy (86 ms) para comprobar que no suma bono +4 ni produce data leakage
+            well_p = ddir / "intervals_wellness.json"
+            well = json.loads(well_p.read_text(encoding="utf-8"))
+            well["items"][-1]["hrv"] = 86.0
+            well_p.write_text(json.dumps(well), encoding="utf-8")
+
+            # Toma a las 10:30 -> preventiva info (no se oculta)
+            save_journal_entry(ddir, {"date": "2025-05-04", "preworkout": "Pre-entreno", "preworkout_time": "10:30"})
+            ov_am = build_overview(ddir)
+            self.assertEqual(ov_am["cross_analysis"]["running_focus"]["activity_id"], "syn_run_01")
+            caf_am = ov_am["cross_analysis"]["caffeine_alerts"]
+            self.assertTrue(any(c.get("preventive") and c.get("level") == "info" for c in caf_am))
+            self.assertIn("sin bono", ov_am["executive_verdict"]["formula_note"])
+            self.assertNotIn("(+4)", ov_am["executive_verdict"]["formula_note"])
+
+            # Toma a las 15:00 -> preventiva warn con (+1d) en corte alto
+            save_journal_entry(ddir, {"date": "2025-05-04", "preworkout": "Pre-entreno (~1 scoop)", "preworkout_time": "15:00"})
+            ov_pm = build_overview(ddir)
+            caf_pm = [c for c in ov_pm["cross_analysis"]["caffeine_alerts"] if c.get("preventive")]
+            self.assertEqual(len(caf_pm), 1)
+            self.assertEqual(caf_pm[0]["level"], "warn")
+            self.assertIn("(+1d)", caf_pm[0]["badge_label"])
 
 
 class DashboardServerSecurityTests(unittest.TestCase):

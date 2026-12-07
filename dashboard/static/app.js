@@ -959,7 +959,9 @@ function renderAlgorithmComparisonChart(algo, data) {
           rect,
           () =>
             `${a.date} · ${a.name}\n${b.label}: ${b.val}\nCalibrado: ${realV} · Sin calibrar: ${watchV} (${a.watch_bias_pct ?? "—"}%)\nIntervals TRIMP: ${ivV}${
-              a.pahr ? `\nPa:Hr: ${a.pahr.pahr_pct >= 0 ? "+" : ""}${a.pahr.pahr_pct} % (${a.pahr.caveat_short})` : ""
+              a.pahr
+                ? `\nPa:Hr: ${a.pahr.pahr_pct !== null && a.pahr.pahr_pct !== undefined ? `${a.pahr.pahr_pct >= 0 ? "+" : ""}${a.pahr.pahr_pct} %` : "N/A"} (${a.pahr.caveat_short})`
+                : ""
             }${a.ppg_strength_caveat ? "\n⚠ Pesas: PPG subestima −7 a −10+ bpm (Zhang 2020)" : ""}${
               a.ppg_water_caveat ? "\n⚠ Natación: error PPG en agua 13 a >50 bpm" : ""
             }`
@@ -1310,11 +1312,14 @@ function renderExecutiveVerdict(data) {
     }
     for (const ca of v.caffeine_alerts || []) {
       if (ca.level === "ok") continue;
+      const chipLabel =
+        ca.badge_label ||
+        (typeof ca.gap_hours === "number" ? `${ca.gap_hours.toFixed(1)} h antes de dormir` : "Preventivo hoy");
       items.push(
         el("div", { class: `obs-timing-card ${ca.level === "info" ? "is-info" : ""}` }, [
           el("div", { class: "obs-timing-head" }, [
             el("strong", { text: "Cruce cafeína / pre-entreno (Gardiner et al., Sleep Med. Rev. 2023)" }),
-            el("span", { class: `obs-chip ${ca.level === "warn" ? "obs-chip-warn" : "obs-chip-muted"}`, text: `${ca.gap_hours.toFixed(1)} h antes de dormir` }),
+            el("span", { class: `obs-chip ${ca.level === "warn" ? "obs-chip-warn" : "obs-chip-muted"}`, text: chipLabel }),
           ]),
           el("p", { text: ca.summary }),
         ])
@@ -1545,14 +1550,24 @@ function renderWorkoutsCross(data) {
             }% (p05 ${nn.spo2_p05_avg ?? "—"}%)`
           : "Sin noche posterior en ventana.";
 
+      const openType = () => {
+        const match = (data.activities || []).find((a) => a.type === wt.type);
+        if (match) selectActivity(match.id);
+      };
+
       return el(
-        "button",
+        "article",
         {
-          type: "button",
+          role: "button",
+          tabindex: "0",
+          "aria-label": `Inspeccionar sesiones de ${wt.label_es}`,
           class: `obs-card workout-type-card ${wt.is_running ? "is-running" : ""}`,
-          onclick: () => {
-            const match = (data.activities || []).find((a) => a.type === wt.type);
-            if (match) selectActivity(match.id);
+          onclick: openType,
+          onkeydown: (ev) => {
+            if (ev.key === "Enter" || ev.key === " ") {
+              ev.preventDefault();
+              openType();
+            }
           },
         },
         [
@@ -1582,6 +1597,9 @@ function renderWorkoutsCross(data) {
           ]),
           el("div", { class: "wt-next-night", text: nnLine }),
           el("p", { class: "wt-takeaway", text: wt.takeaway }),
+          wt.collinearity_warning
+            ? el("p", { class: "obs-muted wt-caveat", text: `[sesgo colinealidad] ${wt.collinearity_warning}` })
+            : null,
         ]
       );
     })
@@ -2769,7 +2787,14 @@ function renderActivityInspector(act) {
           `${banVal} (reloj ${cmp.watch_bias_pct}%)`,
         ])
       : null,
-    cmp?.pahr ? el("span", {}, [el("strong", { text: "Pa:Hr: " }), `+${cmp.pahr.pahr_pct} %`]) : null,
+    cmp?.pahr
+      ? el("span", {}, [
+          el("strong", { text: "Pa:Hr: " }),
+          cmp.pahr.pahr_pct !== null && cmp.pahr.pahr_pct !== undefined
+            ? `${cmp.pahr.pahr_pct >= 0 ? "+" : ""}${cmp.pahr.pahr_pct} %`
+            : "N/A (<15 min)",
+        ])
+      : null,
     el("span", {}, [el("strong", { text: "Calorías: " }), `${act.calories ?? "—"} kcal`])
   );
 
@@ -2782,7 +2807,7 @@ function renderActivityInspector(act) {
 
   const W = 580;
   const H = 235;
-  const m = { t: 18, r: 42, b: 30, l: 42 };
+  const m = { t: 18, r: 58, b: 30, l: 42 };
   const iw = W - m.l - m.r;
   const ih = H - m.t - m.b;
 

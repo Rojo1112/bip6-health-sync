@@ -92,20 +92,30 @@ def _calc_pahr_decoupling(
     walk_cnt = sum(1 for v, _ in pairs if 0.5 < v < 1.8)
     walk_pct = round(walk_cnt * 100.0 / len(pairs), 1)
     non_stationary = walk_pct > 25.0
+    duration_adequate = len(pairs) >= 1800
+    too_short = len(pairs) < 900  # < 15 min: cinetica de arranque, Pa:Hr no valido fisiologicamente
     caveat_parts: list[str] = []
+    if too_short:
+        caveat_parts.append(f"Duración insuficiente ({len(pairs)//60}m {len(pairs)%60:02d}s < 15 min; Pa:Hr clásico exige ≥30 min)")
+    elif not duration_adequate:
+        caveat_parts.append(f"Duración corta ({len(pairs)//60}m < 30 min: Pa:Hr preliminar)")
     if non_stationary:
         caveat_parts.append(f"No estacionario: caminar–trotar ({walk_pct} % en 0,5–1,8 m/s)")
     caveat_parts.append("sin barómetro ni GPS (pendientes sesgan Pa:Hr)")
 
     return {
-        "pahr_pct": pahr,
+        "pahr_pct": None if too_short else pahr,
         "ef_first": round(ef1 * 1000, 2),
         "ef_second": round(ef2 * 1000, 2),
         "samples": len(pairs),
-        "duration_adequate": len(pairs) >= 1800,
+        "duration_adequate": duration_adequate,
         "walk_pct": walk_pct,
         "non_stationary": non_stationary,
-        "non_stationary_label": "No estacionario: caminar–trotar" if non_stationary else "Ritmo relativamente continuo",
+        "non_stationary_label": (
+            "Duración insuficiente (<15 min)"
+            if too_short
+            else ("No estacionario: caminar–trotar" if non_stationary else "Ritmo relativamente continuo")
+        ),
         "barometer_caveat": "El Bip 6 carece de barómetro y el GPS se descarta por privacidad; desniveles sesgan Pa:Hr.",
         "caveat_short": " · ".join(caveat_parts),
     }
@@ -301,16 +311,18 @@ def build_algorithm_audit(
     overall_bias = (
         round(((total_watch_cfg - total_real_m) / total_real_m) * 100.0, 1) if total_real_m > 0 else None
     )
-    latest_run_cmp = next((x for x in act_comparisons if x["type"] in ("Run", "VirtualRun") and x.get("pahr")), None)
+    run_cmps_with_pahr = [x for x in act_comparisons if x["type"] in ("Run", "VirtualRun") and x.get("pahr")]
+    latest_run_cmp = next(
+        (x for x in run_cmps_with_pahr if x["pahr"].get("pahr_pct") is not None),
+        run_cmps_with_pahr[0] if run_cmps_with_pahr else None,
+    )
     pahr_txt = ""
     if latest_run_cmp and latest_run_cmp.get("pahr"):
         po = latest_run_cmp["pahr"]
         dist_km = round((latest_run_cmp.get("distance_m") or 0.0) / 1000.0, 2)
-        pahr_txt = (
-            f" Pa:Hr en tu carrera más reciente ({dist_km} km): "
-            f"{'+' if po['pahr_pct'] >= 0 else ''}{po['pahr_pct']} % "
-            f"[{po['caveat_short']}]."
-        )
+        pv = po.get("pahr_pct")
+        p_str = f"{'+' if pv >= 0 else ''}{pv} %" if isinstance(pv, (int, float)) else "N/A (<15 min)"
+        pahr_txt = f" Pa:Hr en tu carrera sustancial más reciente ({dist_km} km): {p_str} [{po['caveat_short']}]."
 
     vo2_val = device.get("vo2max")
     vo2_note = (

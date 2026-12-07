@@ -761,7 +761,7 @@ function renderKpis(data) {
     const topPeak = Math.max(...dayActs.map((a) => a.hr_max || 0));
     const names = dayActs.map((a) => a.name).slice(0, 3).join(" · ");
     if (tKicker) tKicker.textContent = `ACTIVIDAD DEL DÍA · ${fmtShortDate(row.date)}`;
-    tHead.textContent = `${dayActs.length} sesión${dayActs.length > 1 ? "es" : ""} · ${fmtSec(totalDur)} · ${totalCals} kcal*`;
+    tHead.textContent = `${dayActs.length} ${dayActs.length > 1 ? "sesiones" : "sesión"} · ${fmtSec(totalDur)} · ${totalCals} kcal*`;
     if (tSub) {
       const tdeeNote = dayEnergy ? ` · TDEE est. ${dayEnergy.tdee_kcal.toLocaleString("es-CO")} kcal` : "";
       tSub.textContent = `${names}${tdeeNote}`;

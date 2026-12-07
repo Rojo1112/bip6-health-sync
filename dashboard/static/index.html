@@ -36,6 +36,7 @@
 
       <!-- Navegación ejecutiva de 4 vistas integrada en la barra superior -->
       <div class="obs-tablist" id="main-tablist" role="tablist" aria-label="Vistas principales">
+        <span id="main-tab-indicator" class="obs-tab-indicator" aria-hidden="true"></span>
         <button type="button" role="tab" id="main-tab-verdict" class="obs-tab-btn" data-panel="main-panel-verdict" aria-controls="main-panel-verdict" aria-selected="true" tabindex="0">
           Hoy
         </button>
@@ -190,6 +191,15 @@
 
             <!-- Alertas cronobiológicas activas (Leota 2025 <4 h · Gardiner 2023 cafeína) -->
             <div id="cross-timing-alerts" class="obs-timing-alerts" hidden></div>
+
+            <!-- Radiografía interactiva del día seleccionado: qué significa · por qué está así · qué hacer -->
+            <section aria-labelledby="day-insights-heading" class="obs-section obs-insights-section">
+              <div class="obs-section-head">
+                <h2 id="day-insights-heading">Radiografía del día · Qué significa, por qué y qué hacer</h2>
+                <span id="day-insights-subtitle" class="obs-muted">Haz clic en cualquier métrica para abrir su base científica y recomendación</span>
+              </div>
+              <div id="day-insights-grid" class="obs-insights-grid"></div>
+            </section>
 
             <!-- Comparativa Post-Trote vs Post-Pesas/Otros vs Post-Descanso -->
             <section aria-labelledby="cross-heading" class="obs-section">

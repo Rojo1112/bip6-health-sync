@@ -1,12 +1,28 @@
-/* BioSync · Performance Obsidian (OLED #000000, elevación por luminancia, cero ruido visual) */
+/* BioSync · Performance Obsidian Air (OLED limpio, tipografía local Inter + JetBrains Mono, micro-animaciones) */
+
+@font-face {
+  font-family: "Inter";
+  src: url("/static/fonts/inter-var-latin.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("/static/fonts/jetbrains-mono-var-latin.woff2") format("woff2");
+  font-weight: 100 800;
+  font-style: normal;
+  font-display: swap;
+}
 
 :root {
-  --bg-oled: #000000;
-  --surface-oled: #0d1015;
-  --surface-2-oled: #141922;
-  --border-oled: rgba(255, 255, 255, 0.06);
-  --border-strong-oled: rgba(255, 255, 255, 0.12);
-  --text-oled: #f8fafc;
+  --bg-oled: #050608;
+  --surface-oled: #0a0c10;
+  --surface-2-oled: #11151d;
+  --border-oled: rgba(255, 255, 255, 0.065);
+  --border-strong-oled: rgba(255, 255, 255, 0.13);
+  --text-oled: #f5f7fa;
   --muted-oled: #8b95a7;
 
   --cyan-oled: #38bdf8;
@@ -1488,4 +1504,265 @@ body {
   padding: 0.05rem 0.28rem;
   border-radius: 4px;
   background: var(--surface);
+}
+
+/* ==================== V1 · OBSIDIAN AIR (Limpieza + Animaciones Suaves) ==================== */
+
+.obs-topbar {
+  backdrop-filter: blur(18px);
+  border-bottom: 1px solid var(--border);
+}
+
+.obs-tablist {
+  position: relative;
+  background: color-mix(in srgb, var(--surface) 88%, transparent);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 3px;
+}
+
+.obs-tab-indicator {
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  left: 3px;
+  width: 0;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--text) 12%, transparent);
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--text) 14%, transparent);
+  transition: transform 340ms cubic-bezier(0.22, 1, 0.36, 1), width 340ms cubic-bezier(0.22, 1, 0.36, 1), opacity 200ms ease;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.obs-tab-btn {
+  position: relative;
+  z-index: 1;
+  border-radius: 999px;
+  background: transparent !important;
+  transition: color 200ms ease;
+}
+
+.obs-btn,
+.obs-icon-btn {
+  border-radius: 999px;
+  transition: background 180ms ease, border-color 180ms ease, color 180ms ease, transform 120ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.obs-btn:active,
+.obs-icon-btn:active {
+  transform: scale(0.96);
+}
+
+.obs-btn-primary {
+  background: var(--text);
+  color: var(--bg);
+  border-color: transparent;
+  font-weight: 600;
+}
+
+.obs-btn-primary:hover {
+  filter: brightness(0.92);
+}
+
+.obs-card {
+  border: 1px solid var(--border);
+  box-shadow: none;
+  transition: border-color 220ms ease, background 220ms ease;
+}
+
+.obs-card:hover {
+  border-color: var(--border-strong);
+}
+
+.obs-big-num,
+.gauge-score-text,
+.obs-hr-pill strong,
+.obs-insight-val {
+  font-family: "Inter", system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.025em;
+}
+
+.obs-insight-meta,
+.obs-formula-text,
+.obs-chip {
+  font-variant-numeric: tabular-nums;
+}
+
+.obs-gauge-wrap {
+  position: relative;
+}
+
+.obs-gauge-wrap::before {
+  content: "";
+  position: absolute;
+  inset: 20px;
+  border-radius: 50%;
+  background: var(--verdict-glow);
+  filter: blur(28px);
+  opacity: 0.22;
+  pointer-events: none;
+  animation: obsAirBreathe calc(var(--hb-period) * 2.2) ease-in-out infinite;
+  transition: background 650ms ease;
+}
+
+@keyframes obsAirBreathe {
+  0%,
+  100% {
+    transform: scale(0.92);
+    opacity: 0.16;
+  }
+  50% {
+    transform: scale(1.06);
+    opacity: 0.3;
+  }
+}
+
+.motion-paused .obs-gauge-wrap::before {
+  animation: none;
+}
+
+/* Radiografía interactiva del día (6 tarjetas científicas expandibles) */
+.obs-insights-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.85rem;
+}
+
+@media (max-width: 1024px) {
+  .obs-insights-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 660px) {
+  .obs-insights-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.obs-insight-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  padding: 0.95rem 1.05rem;
+  transition: border-color 220ms ease, background 220ms ease, transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.obs-insight-card:hover {
+  border-color: var(--border-strong);
+  transform: translateY(-1px);
+}
+
+.obs-insight-card[open] {
+  border-color: color-mix(in srgb, var(--text) 20%, transparent);
+  background: color-mix(in srgb, var(--surface-2) 65%, var(--surface));
+}
+
+.obs-insight-summary {
+  list-style: none;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.obs-insight-summary::-webkit-details-marker {
+  display: none;
+}
+
+.obs-insight-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.obs-insight-title {
+  font-size: 0.78rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--muted);
+}
+
+.obs-insight-val-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 0.5rem;
+}
+
+.obs-insight-val {
+  font-size: 1.35rem;
+  font-weight: 680;
+  color: var(--text);
+  line-height: 1.15;
+}
+
+.obs-insight-chevron {
+  font-size: 0.78rem;
+  color: var(--muted);
+  transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.obs-insight-card[open] .obs-insight-chevron {
+  transform: rotate(180deg);
+}
+
+.obs-insight-delta {
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+.obs-insight-body {
+  margin-top: 0.8rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  font-size: 0.81rem;
+  line-height: 1.48;
+  color: color-mix(in srgb, var(--text) 86%, var(--muted));
+  animation: obsInsightReveal 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes obsInsightReveal {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.obs-insight-body p {
+  margin: 0;
+}
+
+.obs-insight-body strong {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.obs-insight-evidence {
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-size: 0.71rem;
+  color: var(--muted);
+  padding: 0.3rem 0.5rem;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--bg) 55%, transparent);
+  border: 1px solid var(--border);
+}
+
+.obs-insight-source {
+  font-size: 0.72rem;
+  color: var(--muted);
+}
+
+.obs-live-dot.is-error {
+  background: var(--coral);
 }

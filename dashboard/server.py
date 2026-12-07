@@ -48,6 +48,8 @@ SYNC_TIMEOUT_SECS = 35
 ALLOWED_STATIC: dict[str, tuple[str, str]] = {
     "/static/styles.css": ("styles.css", "text/css; charset=utf-8"),
     "/static/app.js": ("app.js", "application/javascript; charset=utf-8"),
+    "/static/fonts/inter-var-latin.woff2": ("fonts/inter-var-latin.woff2", "font/woff2"),
+    "/static/fonts/jetbrains-mono-var-latin.woff2": ("fonts/jetbrains-mono-var-latin.woff2", "font/woff2"),
 }
 
 
@@ -181,6 +183,7 @@ def make_handler(
                     "default-src 'self'",
                     f"script-src 'nonce-{nonce}' 'strict-dynamic'",
                     "style-src 'self'",
+                    "font-src 'self'",
                     "img-src 'self' data:",
                     "connect-src 'self'",
                     "object-src 'none'",
@@ -231,10 +234,38 @@ def make_handler(
             finally:
                 sse_slots.release()
 
+        def do_HEAD(self) -> None:  # noqa: N802
+            if not self._check_host():
+                return
+            path = urlparse(self.path).path
+            if path in ("/", "/index.html", "/api/health") or path in ALLOWED_STATIC:
+                self.send_response(200)
+                self._common_headers()
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if path == "/favicon.ico":
+                self.send_response(204)
+                self._common_headers()
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(404)
+            self._common_headers()
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
         def do_GET(self) -> None:  # noqa: N802
             if not self._check_host():
                 return
             path = urlparse(self.path).path
+
+            if path == "/favicon.ico":
+                self.send_response(204)
+                self._common_headers()
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
 
             if path == "/" or path == "/index.html":
                 if not self._check_fetch_metadata(allow_navigate=True):

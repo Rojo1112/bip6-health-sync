@@ -405,6 +405,13 @@ function initAccessibleFormValidation(form) {
   }, true);
 }
 
+function moveMainTabIndicator(targetTab) {
+  const ind = document.getElementById("main-tab-indicator");
+  if (!ind || !targetTab) return;
+  ind.style.width = `${targetTab.offsetWidth}px`;
+  ind.style.transform = `translateX(${Math.max(0, targetTab.offsetLeft - 3)}px)`;
+}
+
 function activateMainTab(panelId, focusTab = false) {
   const tablist = document.getElementById("main-tablist");
   if (!tablist) return;
@@ -423,6 +430,7 @@ function activateMainTab(panelId, focusTab = false) {
       else panel.setAttribute("hidden", "until-found");
     }
   });
+  requestAnimationFrame(() => moveMainTabIndicator(targetTab));
   if (focusTab) targetTab.focus();
 }
 
@@ -453,6 +461,10 @@ function initMainTabs() {
   });
 
   activateMainTab(state.activeTabId, false);
+  window.addEventListener("resize", () => {
+    const active = tablist.querySelector('[role="tab"][aria-selected="true"]');
+    if (active) moveMainTabIndicator(active);
+  });
 }
 
 // -------------------- Navegación global de días + Monitor Cardíaco --------------------
@@ -469,6 +481,7 @@ function setSelectedDay(dateStr) {
   state.selectedDay = exists ? dateStr : series[series.length - 1].date;
 
   renderDayNavigator(state.overview);
+  renderExecutiveVerdict(state.overview);
   renderKpis(state.overview);
   renderCrossAnalysis(state.overview);
   renderSleepDeepSection(state.overview);
@@ -1219,11 +1232,19 @@ function renderExecutiveVerdict(data) {
   const stage = document.getElementById("obs-ring-stage");
   if (!v || !gaugeBox) return;
 
-  const score = Math.max(0, Math.min(100, Number(v.readiness_score) || 0));
+  const dayKey = state.selectedDay || v.date;
+  const dayEval = (v.by_day && dayKey && v.by_day[dayKey]) || null;
+  const activeDate = dayEval?.date || v.date;
+  const activeLevel = dayEval?.status_level || v.status_level;
+  const activeLabel = dayEval?.status_label || v.status_label;
+  const activeAction = dayEval?.action_text || (v.cards || [])[0]?.text || "";
+  const activeFormula = dayEval?.formula_note || v.formula_note || "";
+
+  const score = Math.max(0, Math.min(100, Number(dayEval ? dayEval.readiness_score : v.readiness_score) || 0));
   const strokeColor =
-    v.status_level === "ok"
+    activeLevel === "ok"
       ? "var(--emerald)"
-      : v.status_level === "warn"
+      : activeLevel === "warn"
       ? "var(--amber)"
       : "var(--coral)";
   if (stage) stage.style.setProperty("--verdict-glow", strokeColor);
@@ -1231,6 +1252,8 @@ function renderExecutiveVerdict(data) {
   const r = 68;
   const circ = 2 * Math.PI * r;
   const targetOffset = circ * (1 - score / 100);
+  const prevScore = typeof state.lastVerdictScore === "number" ? state.lastVerdictScore : 0;
+  const startOffset = isMotionPaused() ? targetOffset : circ * (1 - prevScore / 100);
 
   const arc = svgEl("circle", {
     cx: 85,
@@ -1240,10 +1263,11 @@ function renderExecutiveVerdict(data) {
     stroke: strokeColor,
   });
   arc.style.strokeDasharray = `${circ.toFixed(1)}`;
-  arc.style.strokeDashoffset = isMotionPaused() ? `${targetOffset.toFixed(1)}` : `${circ.toFixed(1)}`;
+  arc.style.strokeDashoffset = `${startOffset.toFixed(1)}`;
 
   const statusTag =
-    v.status_level === "ok" ? "ÓPTIMO" : v.status_level === "warn" ? "FATIGA ACTIVA" : "RECUPERACIÓN";
+    activeLevel === "ok" ? "ÓPTIMO" : activeLevel === "warn" ? "FATIGA ACTIVA" : "RECUPERACIÓN";
+  const scoreTextNode = document.createTextNode(`${isMotionPaused() ? score : prevScore}%`);
 
   const svg = svgEl(
     "svg",
@@ -1251,14 +1275,12 @@ function renderExecutiveVerdict(data) {
       viewBox: "0 0 170 170",
       class: "gauge-svg",
       role: "img",
-      "aria-label": `Índice compuesto local: ${score} por ciento`,
+      "aria-label": `Índice compuesto local (${activeDate || "hoy"}): ${score} por ciento`,
     },
     [
       svgEl("circle", { cx: 85, cy: 85, r, class: "gauge-track" }),
       arc,
-      svgEl("text", { x: 85, y: 90, "text-anchor": "middle", class: "gauge-score-text" }, [
-        document.createTextNode(`${score}%`),
-      ]),
+      svgEl("text", { x: 85, y: 90, "text-anchor": "middle", class: "gauge-score-text" }, [scoreTextNode]),
       svgEl("text", { x: 85, y: 112, "text-anchor": "middle", class: "gauge-sub-text" }, [
         document.createTextNode(statusTag),
       ]),
@@ -1266,19 +1288,29 @@ function renderExecutiveVerdict(data) {
   );
   gaugeBox.replaceChildren(svg);
   if (!isMotionPaused()) {
+    const t0 = performance.now();
+    const dur = 480;
     requestAnimationFrame(() => {
       arc.style.strokeDashoffset = `${targetOffset.toFixed(1)}`;
     });
+    const tickNum = (now) => {
+      const p = Math.min(1, (now - t0) / dur);
+      const ease = 1 - Math.pow(1 - p, 3);
+      scoreTextNode.nodeValue = `${Math.round(prevScore + (score - prevScore) * ease)}%`;
+      if (p < 1) requestAnimationFrame(tickNum);
+    };
+    requestAnimationFrame(tickNum);
   }
+  state.lastVerdictScore = score;
 
-  const sb = statusBadgeInfo(v.status_level);
+  const sb = statusBadgeInfo(activeLevel);
   if (stBadge) {
-    stBadge.textContent = v.date ? `${sb.label} · ${fmtShortDate(v.date)}` : sb.label;
-    stBadge.className = `obs-chip ${v.status_level === "ok" ? "obs-chip-ok" : v.status_level === "warn" ? "obs-chip-warn" : "obs-chip-alert"}`;
+    stBadge.textContent = activeDate ? `${sb.label} · ${fmtShortDate(activeDate)}` : sb.label;
+    stBadge.className = `obs-chip ${activeLevel === "ok" ? "obs-chip-ok" : activeLevel === "warn" ? "obs-chip-warn" : "obs-chip-alert"}`;
   }
   const provBadge = document.getElementById("verdict-provisional-badge");
   if (provBadge) {
-    if (v.hrv_pending_badge) {
+    if (v.hrv_pending_badge && activeDate === v.date) {
       provBadge.textContent = v.hrv_pending_badge;
       provBadge.hidden = false;
     } else {
@@ -1287,12 +1319,63 @@ function renderExecutiveVerdict(data) {
   }
   const heurNote = document.getElementById("verdict-heuristic-note");
   if (heurNote && v.heuristic_label) heurNote.textContent = v.heuristic_label;
-  if (stLabel) stLabel.textContent = v.status_label || "";
-  if (shortLine) {
-    const firstCard = (v.cards || [])[0];
-    shortLine.textContent = firstCard?.text || "";
+  if (stLabel) stLabel.textContent = activeLabel || "";
+  if (shortLine) shortLine.textContent = activeAction;
+  if (noteEl) noteEl.textContent = activeFormula;
+
+  // Radiografía interactiva del día seleccionado (6 métricas con qué significa, por qué y recomendación)
+  const insightsGrid = document.getElementById("day-insights-grid");
+  const insightsSub = document.getElementById("day-insights-subtitle");
+  if (insightsGrid) {
+    const insList = dayEval?.insights || [];
+    if (insightsSub && activeDate) {
+      insightsSub.textContent = `${fmtShortDate(activeDate)} · Haz clic en cada métrica para ver qué significa, por qué está así y qué hacer`;
+    }
+    if (insList.length) {
+      insightsGrid.replaceChildren(
+        ...insList.map((item) => {
+          const chipCls =
+            item.status === "ok"
+              ? "obs-chip-ok"
+              : item.status === "warn"
+              ? "obs-chip-warn"
+              : item.status === "alert"
+              ? "obs-chip-alert"
+              : "obs-chip-muted";
+          const card = el(
+            "details",
+            {
+              class: "obs-insight-card",
+              open: item.status === "warn" || item.status === "alert" ? "" : null,
+            },
+            [
+              el("summary", { class: "obs-insight-summary" }, [
+                el("div", { class: "obs-insight-top" }, [
+                  el("span", { class: "obs-insight-title", text: item.title }),
+                  el("span", { class: `obs-chip ${chipCls}`, text: item.status_label }),
+                ]),
+                el("div", { class: "obs-insight-val-row" }, [
+                  el("strong", { class: "obs-insight-val", text: item.value }),
+                  el("span", { class: "obs-insight-chevron", "aria-hidden": "true", text: "▾" }),
+                ]),
+                el("span", { class: "obs-insight-delta", text: item.delta || "" }),
+              ]),
+              el("div", { class: "obs-insight-body" }, [
+                el("span", { class: "obs-insight-evidence", text: item.evidence }),
+                el("p", {}, [el("strong", { text: "Qué significa: " }), item.meaning]),
+                el("p", {}, [el("strong", { text: "Por qué está así: " }), item.why]),
+                el("p", {}, [el("strong", { text: "Recomendación: " }), item.recommendation]),
+                el("span", { class: "obs-insight-source", text: `Base científica: ${item.source}` }),
+              ]),
+            ]
+          );
+          return card;
+        })
+      );
+    } else {
+      insightsGrid.replaceChildren();
+    }
   }
-  if (noteEl) noteEl.textContent = v.formula_note || "";
 
   // Alertas cronobiológicas activas (Leota 2025 <4 h · Gardiner 2023 cafeína)
   const timingBox = document.getElementById("cross-timing-alerts");
@@ -3166,20 +3249,30 @@ async function loadOverview(isAutoUpdate = false) {
 function initLiveEvents() {
   const pill = document.getElementById("live-pill");
   const text = document.getElementById("live-pill-text");
+  let sseErrors = 0;
   const es = new EventSource("/api/events");
 
   es.addEventListener("ready", () => {
+    sseErrors = 0;
     if (pill) pill.className = "obs-live-dot";
     if (text) text.textContent = "En vivo";
   });
 
   es.addEventListener("update", () => {
+    sseErrors = 0;
     if (pill) pill.className = "obs-live-dot";
     if (text) text.textContent = "En vivo";
     loadOverview(true);
   });
 
   es.addEventListener("error", () => {
+    sseErrors += 1;
+    if (sseErrors >= 5) {
+      es.close();
+      if (pill) pill.className = "obs-live-dot is-error";
+      if (text) text.textContent = "Desconectado";
+      return;
+    }
     if (pill) pill.className = "obs-live-dot is-warn";
     if (text) text.textContent = "Reconectando…";
   });

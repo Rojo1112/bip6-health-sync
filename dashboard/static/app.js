@@ -482,6 +482,7 @@ function setSelectedDay(dateStr) {
 
   renderDayNavigator(state.overview);
   renderExecutiveVerdict(state.overview);
+  renderSourcesFeedback(state.overview);
   renderEnergyAndLoad(state.overview);
   renderKpis(state.overview);
   renderCrossAnalysis(state.overview);
@@ -1417,6 +1418,100 @@ function renderExecutiveVerdict(data) {
       timingBox.replaceChildren();
     }
   }
+}
+
+function renderSourcesFeedback(data) {
+  const grid = document.getElementById("sources-feedback-grid");
+  const crossLine = document.getElementById("sources-cross-line");
+  if (!grid) return;
+
+  const sync = data.sync_status || {};
+  const dev = data.device || {};
+  const dayRow = getSelectedDayRow();
+  const dayDate = dayRow?.date || data.today || "—";
+
+  const fmtAge = (h) => {
+    if (typeof h !== "number" || !Number.isFinite(h)) return "sin fecha";
+    if (h < 1) return `hace ${Math.max(1, Math.round(h * 60))} min`;
+    return `hace ${h.toFixed(1)} h`;
+  };
+
+  const watchOk = typeof sync.hours_since_watch === "number" && sync.hours_since_watch <= 12;
+  const ivOk = typeof sync.hours_since_intervals === "number" && sync.hours_since_intervals <= 12 && !sync.today_hrv_pending;
+
+  const watchAlerts = (sync.alerts || []).filter(
+    (a) => a.code === "hr_today_shifted" || String(a.text || "").toLowerCase().includes("snapshot") || String(a.text || "").toLowerCase().includes("biosync")
+  );
+  const ivAlerts = (sync.alerts || []).filter((a) => !watchAlerts.includes(a));
+
+  const dayHasSnap = Boolean(dayRow?.has_watch_snapshot);
+  const dayHasHrv = dayRow?.hrv_rmssd !== null && dayRow?.hrv_rmssd !== undefined;
+  const daySpo2 = dayRow?.spo2_sleep;
+
+  if (crossLine) {
+    crossLine.textContent =
+      dayHasSnap && dayHasHrv
+        ? `${fmtShortDate(dayDate)}: BioSync e Intervals.icu completos y cruzados (sueño + pulso + SpO₂ + HRV + streams 1 Hz).`
+        : `${fmtShortDate(dayDate)}: ${dayHasSnap ? "BioSync presente" : "sin snapshot BioSync"} · ${
+            dayHasHrv ? "HRV Intervals presente" : "HRV Intervals pendiente"
+          }.`;
+  }
+
+  const watchCard = el("article", { class: "obs-card obs-source-card" }, [
+    el("div", { class: "obs-source-top" }, [
+      el("div", {}, [
+        el("span", { class: "obs-kicker", text: `BIOSYNC · ${dev.name || "RELOJ"}` }),
+        el("h3", { class: "obs-source-title", text: `Último paquete ${fmtAge(sync.hours_since_watch)}` }),
+      ]),
+      el("span", {
+        class: `obs-chip ${watchOk ? "obs-chip-ok" : "obs-chip-warn"}`,
+        text: watchOk ? "Conectado · al día" : "Revisar envío reloj",
+      }),
+    ]),
+    el("div", { class: "obs-source-metrics" }, [
+      el("span", { class: "obs-source-pill", text: `Batería ${dev.battery ?? "—"}%` }),
+      el("span", { class: "obs-source-pill", text: `${sync.watch_snapshots_count ?? 0} snapshots` }),
+      el("span", { class: "obs-source-pill", text: `Últ. pulso ${dev.hr_last ?? "—"} bpm` }),
+      el("span", { class: "obs-source-pill", text: `PAI* ${dev.pai_total ?? "—"}` }),
+      el("span", { class: "obs-source-pill", text: `Rec.* ${dev.recovery_hours ?? "—"} h` }),
+    ]),
+    el("p", {
+      class: "obs-source-body",
+      text: dayHasSnap
+        ? `Aporta en ${fmtShortDate(dayDate)}: fases ópticas*, pulso nocturno minuto a minuto, SpO₂ ${
+            daySpo2 ? `(med ${daySpo2.median}% / p05 ${daySpo2.p05}%)` : "(sin serie)"
+          } y estrés*. Límite: respiración nocturna no exportada (null) y zonas HR de fábrica descalibradas.`
+        : `En ${fmtShortDate(dayDate)} no hay snapshot BioSync (noche cubierta solo con resumen de Intervals.icu).`,
+    }),
+    ...watchAlerts.map((a) => el("p", { class: "obs-source-alert", text: `⚠ ${a.text}` })),
+  ]);
+
+  const ivCard = el("article", { class: "obs-card obs-source-card" }, [
+    el("div", { class: "obs-source-top" }, [
+      el("div", {}, [
+        el("span", { class: "obs-kicker", text: "INTERVALS.ICU · SINCRONIZACIÓN AUTOMÁTICA" }),
+        el("h3", { class: "obs-source-title", text: `Último pull ${fmtAge(sync.hours_since_intervals)}` }),
+      ]),
+      el("span", {
+        class: `obs-chip ${ivOk ? "obs-chip-ok" : "obs-chip-warn"}`,
+        text: sync.today_hrv_pending ? "HRV hoy pendiente" : ivOk ? "Sincronizado" : "Actualizar",
+      }),
+    ]),
+    el("div", { class: "obs-source-metrics" }, [
+      el("span", { class: "obs-source-pill", text: `${sync.wellness_days_count ?? 0} días wellness` }),
+      el("span", { class: "obs-source-pill", text: `${sync.activities_count ?? 0} sesiones` }),
+      el("span", { class: "obs-source-pill", text: `${sync.streams_count ?? 0} streams 1 Hz` }),
+      el("span", { class: "obs-source-pill", text: dayHasHrv ? `HRV ${dayRow.hrv_rmssd} ms` : "HRV —" }),
+      el("span", { class: "obs-source-pill", text: `GPS filtrado: 0` }),
+    ]),
+    el("p", {
+      class: "obs-source-body",
+      text: `Aporta en ${fmtShortDate(dayDate)}: HRV rMSSD nocturna, streams segundo a segundo (~1 Hz) para Banister TRIMPexp calibrado y Pa:Hr, además de CTL/ATL (en arranque en frío mientras n<42 días). Todo entra sin coordenadas GPS.`,
+    }),
+    ...ivAlerts.map((a) => el("p", { class: "obs-source-alert", text: `⚠ ${a.text}` })),
+  ]);
+
+  grid.replaceChildren(watchCard, ivCard);
 }
 
 function renderEnergyAndLoad(data) {
@@ -3411,6 +3506,7 @@ async function loadOverview(isAutoUpdate = false) {
     renderSyncStrip(data);
     renderDayNavigator(data);
     renderExecutiveVerdict(data);
+    renderSourcesFeedback(data);
     renderEnergyAndLoad(data);
     renderKpis(data);
     renderCrossAnalysis(data);

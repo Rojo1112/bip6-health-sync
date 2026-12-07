@@ -2042,3 +2042,69 @@ h3 {
   font: inherit;
   font-size: 0.82rem;
 }
+
+/* ==================== RETROALIMENTACIÓN BIOSYNC ↔ INTERVALS.ICU ==================== */
+
+.obs-sources-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1rem;
+}
+
+@media (max-width: 860px) {
+  .obs-sources-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.obs-source-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.7rem;
+}
+
+.obs-source-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 0.6rem;
+}
+
+.obs-source-title {
+  font-size: 0.96rem;
+  font-weight: 650;
+  margin: 0.15rem 0 0;
+}
+
+.obs-source-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+.obs-source-pill {
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-size: 0.73rem;
+  padding: 0.28rem 0.6rem;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--surface-2) 65%, transparent);
+  border: 1px solid var(--border);
+  color: var(--text);
+}
+
+.obs-source-body {
+  margin: 0;
+  font-size: 0.81rem;
+  line-height: 1.48;
+  color: color-mix(in srgb, var(--text) 85%, var(--muted));
+}
+
+.obs-source-alert {
+  margin: 0;
+  font-size: 0.76rem;
+  color: var(--amber);
+  padding: 0.45rem 0.65rem;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--amber) 9%, transparent);
+  border: 1px solid color-mix(in srgb, var(--amber) 24%, transparent);
+}

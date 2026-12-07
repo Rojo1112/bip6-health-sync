@@ -1,0 +1,19 @@
+{
+  "name": "bip6-health-sync-watch",
+  "version": "1.2.0",
+  "private": true,
+  "description": "Mini-app Zepp OS para sincronizar sueno, pulso y biometria (sin GPS) con un servidor local",
+  "main": "app.js",
+  "scripts": {
+    "build": "zeus build",
+    "preview": "zeus preview",
+    "login": "zeus login",
+    "bridge": "zeus bridge"
+  },
+  "dependencies": {
+    "@zeppos/zml": "0.0.43"
+  },
+  "devDependencies": {
+    "@zeppos/zeus-cli": "1.10.3"
+  }
+}

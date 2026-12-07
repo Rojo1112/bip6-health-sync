@@ -1,0 +1,75 @@
+{
+  "configVersion": "v3",
+  "app": {
+    "appId": 1098421,
+    "appName": "BioSync",
+    "appType": "app",
+    "version": {
+      "code": 4,
+      "name": "1.2.0"
+    },
+    "icon": "icon.png",
+    "vender": "local",
+    "description": "Sincronizacion local de sueno, pulso y biometria (sin GPS)"
+  },
+  "permissions": [
+    "data:os.device.info",
+    "data:user.hd.sleep",
+    "data:user.hd.heart_rate",
+    "data:user.hd.stress",
+    "data:user.hd.spo2",
+    "data:user.hd.pai",
+    "data:user.hd.workout",
+    "data:user.hd.step",
+    "data:user.hd.calorie",
+    "data:user.hd.fat_burning",
+    "data:user.hd.stand",
+    "data:user.hd.distance"
+  ],
+  "runtime": {
+    "apiVersion": {
+      "compatible": "4.0.0",
+      "target": "4.2.0",
+      "minVersion": "4.0.0"
+    }
+  },
+  "debug": false,
+  "targets": {
+    "bip6": {
+      "module": {
+        "page": {
+          "pages": [
+            "page/index"
+          ]
+        },
+        "app-side": {
+          "path": "app-side/index"
+        },
+        "setting": {
+          "path": "setting/index"
+        }
+      },
+      "platforms": [
+        {
+          "deviceSource": 9765120
+        },
+        {
+          "deviceSource": 9765121
+        },
+        {
+          "deviceSource": 10158337
+        }
+      ],
+      "designWidth": 390
+    }
+  },
+  "i18n": {
+    "es-ES": {
+      "appName": "BioSync"
+    },
+    "en-US": {
+      "appName": "BioSync"
+    }
+  },
+  "defaultLanguage": "es-ES"
+}

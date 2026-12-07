@@ -1,0 +1,704 @@
+<!doctype html>
+<html lang="es" data-theme="oled">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark light" />
+    <meta name="csrf-token" content="__CSRF_TOKEN__" />
+    <title>BioSync Local · Panel Biométrico (Amazfit Bip 6)</title>
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23ff3b6b' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2 12h4l2.5-7 4 14 2.8-9 2 2H22'/%3E%3C/svg%3E" />
+    <link rel="stylesheet" href="/static/styles.css" />
+  </head>
+  <body>
+    <a class="skip-link" href="#main-content">Ir al contenido principal</a>
+
+    <header class="topbar">
+      <div class="topbar-brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M2 12h4l2.5-7 4 14 2.8-9 2 2H22" />
+          </svg>
+        </div>
+        <div>
+          <h1>BioSync Local</h1>
+          <p class="subtitle">
+            <span id="device-name">Amazfit Bip 6</span> · 127.0.0.1 aislado · Sin GPS
+          </p>
+        </div>
+      </div>
+
+      <div class="topbar-controls">
+        <span id="live-pill" class="pill pill-live" role="status" aria-live="polite">
+          <span class="dot" aria-hidden="true"></span>
+          <span id="live-pill-text">Conectando…</span>
+        </span>
+
+        <button id="btn-motion-toggle" type="button" class="btn btn-ghost">
+          Pausar animación
+        </button>
+
+        <button id="btn-agent-brief" type="button" class="btn btn-accent">
+          Exportar paquete
+        </button>
+
+        <button id="btn-sync-intervals" type="button" class="btn btn-primary">
+          Refrescar Intervals.icu
+        </button>
+
+        <label class="theme-control">
+          <span class="visually-hidden">Tema visual</span>
+          <select id="theme-select" aria-label="Tema visual">
+            <option value="oled">Tema: Negro OLED</option>
+            <option value="light">Tema: Claro</option>
+            <option value="system">Tema: Sistema</option>
+          </select>
+        </label>
+      </div>
+    </header>
+
+    <main id="main-content" class="container">
+      <!-- Estado técnico y alertas compactas -->
+      <section aria-labelledby="sync-heading" class="sync-strip">
+        <h2 id="sync-heading" class="visually-hidden">Estado de sincronización y alertas</h2>
+        <div id="sync-meta" class="sync-meta"></div>
+        <div id="alerts-container" class="alerts-list" role="region" aria-label="Avisos técnicos"></div>
+      </section>
+
+      <!-- Navegador global entre días + Monitor Cardíaco Animado -->
+      <section class="day-nav-bar" aria-labelledby="day-nav-heading">
+        <h2 id="day-nav-heading" class="visually-hidden">Navegador interactivo de días y pulso</h2>
+
+        <div class="day-nav-controls">
+          <button id="btn-day-prev" type="button" class="btn btn-ghost" aria-label="Ir al día anterior">
+            ← Anterior
+          </button>
+          <label class="day-picker-wrap">
+            <span class="visually-hidden">Seleccionar fecha</span>
+            <select id="global-day-select" aria-label="Seleccionar día de análisis"></select>
+          </label>
+          <button id="btn-day-next" type="button" class="btn btn-ghost" aria-label="Ir al día siguiente">
+            Siguiente →
+          </button>
+          <span id="selected-day-badge" class="badge badge-info">—</span>
+        </div>
+
+        <div class="live-hr-widget" aria-label="Monitor de pulso animado al ritmo medido">
+          <span class="heart-beat-icon" id="heart-beat-dot" aria-hidden="true">♥</span>
+          <div class="live-hr-numbers">
+            <strong id="live-hr-bpm">— bpm</strong>
+            <span id="live-hr-caption" class="muted">Última lectura reloj</span>
+          </div>
+          <svg id="ecg-live-svg" class="ecg-mini" viewBox="0 0 140 36" aria-hidden="true">
+            <path class="ecg-track" d="M 0 18 L 28 18 L 35 18 L 41 11 L 46 25 L 52 4 L 58 31 L 64 15 L 70 18 L 104 18 L 111 12 L 117 24 L 122 6 L 128 30 L 134 18 L 140 18" />
+            <path class="ecg-pulse" d="M 0 18 L 28 18 L 35 18 L 41 11 L 46 25 L 52 4 L 58 31 L 64 15 L 70 18 L 104 18 L 111 12 L 117 24 L 122 6 L 128 30 L 134 18 L 140 18" />
+          </svg>
+        </div>
+      </section>
+
+      <!-- Navegación principal ejecutiva de 4 vistas -->
+      <div class="workspace-tabs" id="workspace-tabs">
+        <div class="main-tablist" id="main-tablist" role="tablist" aria-label="Vistas del panel biométrico">
+          <button type="button" role="tab" id="main-tab-verdict" class="main-tab-btn" data-panel="main-panel-verdict" aria-selected="true" tabindex="0">
+            Veredicto y Cruce
+          </button>
+          <button type="button" role="tab" id="main-tab-sleep" class="main-tab-btn" data-panel="main-panel-sleep" aria-selected="false" tabindex="-1">
+            Sueño y Noche
+          </button>
+          <button type="button" role="tab" id="main-tab-workouts" class="main-tab-btn" data-panel="main-panel-workouts" aria-selected="false" tabindex="-1">
+            Ejercicios y Trote
+          </button>
+          <button type="button" role="tab" id="main-tab-audit" class="main-tab-btn" data-panel="main-panel-audit" aria-selected="false" tabindex="-1">
+            Algoritmos, Auditoría y Diario
+          </button>
+        </div>
+
+        <!-- ==================== VISTA 1: VEREDICTO Y CRUCE ==================== -->
+        <section role="tabpanel" id="main-panel-verdict" aria-labelledby="main-tab-verdict">
+          <div class="tabpanel-inner">
+            <!-- Hero Veredicto Ejecutivo (Gauge + 3 tarjetas concluyentes) -->
+            <article class="card verdict-hero-card">
+              <div class="verdict-hero-grid">
+                <div class="verdict-gauge-col">
+                  <div id="verdict-gauge" class="verdict-gauge-wrap"></div>
+                  <div class="verdict-status-wrap">
+                    <span id="verdict-status-badge" class="badge badge-info">Evaluando…</span>
+                    <p id="verdict-status-label" class="verdict-status-label">—</p>
+                  </div>
+                </div>
+                <div class="verdict-cards-col">
+                  <div class="verdict-cards-grid" id="verdict-cards"></div>
+                  <p id="verdict-formula-note" class="verdict-formula-note muted"></p>
+                </div>
+              </div>
+            </article>
+
+            <!-- KPIs del día seleccionado -->
+            <section aria-labelledby="kpi-heading">
+              <div class="section-head">
+                <h2 id="kpi-heading">Indicadores del día seleccionado</h2>
+                <span id="kpi-date-label" class="muted"></span>
+              </div>
+              <div id="kpi-grid" class="kpi-grid"></div>
+            </section>
+
+            <!-- Retroalimentación cruzada T-1 -> Noche y Hoy (Post-Trote vs Otros vs Descanso) -->
+            <section aria-labelledby="cross-heading">
+              <div class="section-head">
+                <h2 id="cross-heading">Cruce: Ejercicio de ayer (T-1) → Noche y Hoy</h2>
+                <span class="muted">Impacto directo de trotar vs pesas/otros vs descanso en sueño, rHR, HRV, SpO₂ y respiración</span>
+              </div>
+
+              <div id="cross-groups-grid" class="cross-groups-grid"></div>
+
+              <article class="card table-card cross-matrix-card">
+                <header class="card-header">
+                  <div>
+                    <h3>Línea de tiempo cruzada (Ayer → Esta noche)</h3>
+                    <p class="card-sub">Haz clic en cualquier fila para inspeccionar ese día en todo el panel</p>
+                  </div>
+                  <span id="cross-resp-pill" class="badge badge-info">Respiración: sin dato exportado (null)</span>
+                </header>
+                <div tabindex="0" role="region" aria-labelledby="cross-table-caption" class="table-wrapper">
+                  <table id="cross-table" class="data-table cross-table">
+                    <caption id="cross-table-caption" class="visually-hidden">Cruce diario entre ejercicio previo y respuesta nocturna</caption>
+                    <thead>
+                      <tr>
+                        <th scope="col">Noche / Hoy</th>
+                        <th scope="col">Ayer (T-1)</th>
+                        <th scope="col">Sueño neto</th>
+                        <th scope="col">rHR (Δ)</th>
+                        <th scope="col">Pulso noche</th>
+                        <th scope="col">HRV</th>
+                        <th scope="col">SpO₂ mín</th>
+                        <th scope="col">Resp.</th>
+                        <th scope="col">Conclusión</th>
+                      </tr>
+                    </thead>
+                    <tbody id="cross-tbody"></tbody>
+                  </table>
+                </div>
+              </article>
+            </section>
+          </div>
+        </section>
+
+        <!-- ==================== VISTA 2: SUEÑO Y NOCHE ==================== -->
+        <section role="tabpanel" id="main-panel-sleep" aria-labelledby="main-tab-sleep" hidden="until-found">
+          <div class="tabpanel-inner">
+            <!-- Gráfica Multimodal Unificada de Noche -->
+            <article class="card chart-card multimodal-card">
+              <header class="card-header">
+                <div>
+                  <h2>Vista nocturna multimodal: Fases + Pulso + SpO₂ + Respiración</h2>
+                  <p class="card-sub" id="multimodal-readout">Sincronizado con el navegador de días superior · desliza para inspeccionar minuto a minuto</p>
+                </div>
+                <div class="layer-toggles" role="group" aria-label="Capas de la gráfica nocturna">
+                  <label class="toggle-chip">
+                    <input type="checkbox" id="toggle-night-stages" checked />
+                    <span>Fases</span>
+                  </label>
+                  <label class="toggle-chip">
+                    <input type="checkbox" id="toggle-night-hr" checked />
+                    <span>Pulso</span>
+                  </label>
+                  <label class="toggle-chip">
+                    <input type="checkbox" id="toggle-night-spo2" checked />
+                    <span>SpO₂</span>
+                  </label>
+                </div>
+              </header>
+
+              <div id="hypno-pills" class="inline-pills multimodal-pills"></div>
+              <div class="chart-stage chart-stage-tall" id="chart-night-multimodal"></div>
+
+              <div class="respiration-strip" id="respiration-honest-strip">
+                <span class="resp-badge">Respiración nocturna</span>
+                <span id="respiration-honest-text">Sin dato exportado (null en reloj/puente actual; nunca se inventa).</span>
+              </div>
+
+              <p id="sleep-agent-interp" class="sleep-interp"></p>
+              <footer class="card-footer muted" id="sleep-caveat"></footer>
+            </article>
+
+            <!-- 5 Medidores de Rangos + Regularidad semanal -->
+            <div class="sleep-deep-grid">
+              <article class="card meters-card">
+                <header class="card-header">
+                  <div>
+                    <h3>Tus fases frente a rangos adultos de referencia</h3>
+                    <p class="card-sub">Banda verde = rango típico adulto (PSG) · marcador animado = tu noche</p>
+                  </div>
+                </header>
+                <div id="sleep-meters" class="meters-list"></div>
+              </article>
+
+              <article class="card chart-card">
+                <header class="card-header">
+                  <div>
+                    <h3>Sueño diario y regularidad semanal</h3>
+                    <p class="card-sub">Horas netas, etapas y línea guía 7 h · clic en barra para cambiar de día</p>
+                  </div>
+                  <div class="legend" aria-hidden="true">
+                    <span><i class="swatch sw-indigo"></i>Profundo</span>
+                    <span><i class="swatch sw-violet"></i>REM</span>
+                    <span><i class="swatch sw-sky"></i>Ligero</span>
+                    <span><i class="swatch sw-slate"></i>Intervals</span>
+                  </div>
+                </header>
+                <div class="chart-stage" id="chart-sleep"></div>
+                <footer class="card-footer muted" id="chart-sleep-note"></footer>
+              </article>
+            </div>
+
+            <!-- Curva completa del día (HR 24h) + Tendencia SpO2 multi-día -->
+            <div class="charts-grid">
+              <article class="card chart-card">
+                <header class="card-header">
+                  <div>
+                    <h3>Curva de pulso del día (heart_rate.today)</h3>
+                    <p class="card-sub" id="day-hr-readout">Pulso 5 min + verificación de alineación horaria 1:1</p>
+                  </div>
+                  <span id="day-hr-align-badge" class="badge badge-info">—</span>
+                </header>
+                <div class="chart-stage" id="chart-day-hr"></div>
+                <footer class="card-footer muted" id="chart-day-hr-note"></footer>
+              </article>
+
+              <article class="card chart-card">
+                <header class="card-header">
+                  <div>
+                    <h3>Tendencia de oxigenación SpO₂ (ventana completa)</h3>
+                    <p class="card-sub" id="spo2-readout">Lecturas deduplicadas · umbrales 94 % y 90 %</p>
+                  </div>
+                  <div class="legend" aria-hidden="true">
+                    <span><i class="swatch sw-emerald"></i>≥ 94 %</span>
+                    <span><i class="swatch sw-amber"></i>90–93 %</span>
+                    <span><i class="swatch sw-coral"></i>&lt; 90 %</span>
+                  </div>
+                </header>
+                <div class="chart-stage" id="chart-spo2"></div>
+                <footer class="card-footer muted" id="chart-spo2-note"></footer>
+              </article>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== VISTA 3: EJERCICIOS Y TROTE ==================== -->
+        <section role="tabpanel" id="main-panel-workouts" aria-labelledby="main-tab-workouts" hidden="until-found">
+          <div class="tabpanel-inner">
+            <!-- Foco especial en el último trote + noche siguiente -->
+            <article class="card run-focus-card" id="run-focus-card">
+              <header class="card-header">
+                <div>
+                  <h2>Foco: Último trote y su huella en la noche siguiente</h2>
+                  <p class="card-sub" id="run-focus-sub">Cruce de distancia, ritmo, pulso, TRIMP calibrado, Pa:Hr y respuesta nocturna</p>
+                </div>
+                <span id="run-focus-badge" class="badge badge-info">—</span>
+              </header>
+              <div id="run-focus-body" class="run-focus-body"></div>
+            </article>
+
+            <!-- Tarjetas comparativas por tipo de ejercicio -->
+            <section aria-labelledby="workout-types-heading">
+              <div class="section-head">
+                <h2 id="workout-types-heading">Retroalimentación por tipo de ejercicio</h2>
+                <span class="muted">Haz clic en un tipo para abrir su sesión más reciente en el inspector ~1 Hz</span>
+              </div>
+              <div id="workout-types-grid" class="workout-types-grid"></div>
+            </section>
+
+            <!-- Navegador de sesiones + Tabla + Inspector ~1 Hz -->
+            <section aria-labelledby="workouts-heading">
+              <div class="section-head">
+                <h2 id="workouts-heading">Inspector de entrenamientos (~1 Hz)</h2>
+                <div class="workout-nav-controls">
+                  <button id="btn-act-prev" type="button" class="btn btn-ghost btn-sm" aria-label="Entrenamiento anterior">
+                    ← Más antiguo
+                  </button>
+                  <label>
+                    <span class="visually-hidden">Seleccionar entrenamiento</span>
+                    <select id="activity-select" aria-label="Seleccionar entrenamiento"></select>
+                  </label>
+                  <button id="btn-act-next" type="button" class="btn btn-ghost btn-sm" aria-label="Entrenamiento siguiente">
+                    Más reciente →
+                  </button>
+                </div>
+              </div>
+
+              <div class="workouts-layout">
+                <article class="card table-card">
+                  <div tabindex="0" role="region" aria-labelledby="workouts-table-caption" class="table-wrapper">
+                    <table id="workouts-table" class="data-table workouts-table">
+                      <caption id="workouts-table-caption" class="visually-hidden">Lista de entrenamientos registrados</caption>
+                      <thead>
+                        <tr>
+                          <th scope="col">Fecha</th>
+                          <th scope="col">Sesión</th>
+                          <th scope="col">Duración</th>
+                          <th scope="col">Dist.</th>
+                          <th scope="col">FC med/máx</th>
+                          <th scope="col">TRIMP cal.</th>
+                        </tr>
+                      </thead>
+                      <tbody id="workouts-tbody"></tbody>
+                    </table>
+                  </div>
+                </article>
+
+                <article class="card chart-card">
+                  <header class="card-header">
+                    <div>
+                      <h3 id="act-detail-title">Inspector de sesión</h3>
+                      <p class="card-sub" id="act-detail-sub">Curva segundo a segundo con trazador animado y deriva cardíaca</p>
+                    </div>
+                    <label class="toggle-chip">
+                      <input type="checkbox" id="toggle-act-cadence" checked />
+                      <span>Cadencia</span>
+                    </label>
+                  </header>
+                  <div id="act-detail-metrics" class="mini-metrics"></div>
+                  <div class="chart-stage" id="chart-activity"></div>
+                  <div id="act-detail-buckets" class="buckets-bar"></div>
+                  <details class="guide-box">
+                    <summary>¿Qué significa Pa:Hr, Banister TRIMPexp y el límite PPG en fuerza?</summary>
+                    <div class="guide-content">
+                      <p><strong>Desacople aeróbico (Pa:Hr):</strong> mide cuánto cae tu eficiencia (velocidad / FC) entre la 1.ª y 2.ª mitad en carreras continuas; <code>&lt; 5 %</code> sugiere buena estabilidad aeróbica.</p>
+                      <p><strong>Banister TRIMPexp calibrado:</strong> usa tu <code>rHR</code> real medida en lugar de la zona por defecto del reloj. En pesas, el sensor óptico de muñeca suele subestimar el pulso por tensión del antebrazo (Zhang et al., 2020).</p>
+                    </div>
+                  </details>
+                </article>
+              </div>
+            </section>
+          </div>
+        </section>
+
+        <!-- ==================== VISTA 4: ALGORITMOS, AUDITORÍA Y DIARIO ==================== -->
+        <section role="tabpanel" id="main-panel-audit" aria-labelledby="main-tab-audit" hidden="until-found">
+          <div class="tabpanel-inner">
+            <!-- Laboratorio de 4 Algoritmos Abiertos vs Amazfit Bip 6 -->
+            <section aria-labelledby="algo-heading">
+              <div class="section-head">
+                <h2 id="algo-heading">Laboratorio y auditoría de algoritmos (Abiertos vs Amazfit Bip 6)</h2>
+                <span class="muted">Fórmulas revisadas por pares ejecutadas sobre tus JSON locales · sin cajas negras</span>
+              </div>
+
+              <article class="card algo-lab-card">
+                <div id="algo-tabs" class="algo-tabs" role="tablist" aria-label="Seleccionar algoritmo para auditar"></div>
+
+                <div id="algo-panel" class="algo-panel-wrap" role="tabpanel">
+                  <div class="tabpanel-inner algo-panel-inner">
+                    <div class="algo-head-row">
+                      <div>
+                        <h3 id="algo-title">—</h3>
+                        <p class="card-sub" id="algo-paper">—</p>
+                      </div>
+                      <span id="algo-verdict-badge" class="badge badge-ok">—</span>
+                    </div>
+
+                    <div class="algo-formula-box">
+                      <span class="muted">Fórmula auditada:</span>
+                      <code id="algo-formula">—</code>
+                    </div>
+
+                    <div id="algo-calibration-bar" class="calib-bar" hidden>
+                      <label class="calib-control">
+                        <span class="muted">Constante Banister (lactato):</span>
+                        <select id="banister-coef-select" aria-label="Seleccionar constante Banister">
+                          <option value="m">k = 1,92 · Y = 0,64 (estándar masc.)</option>
+                          <option value="f">k = 1,67 · Y = 0,86 (estándar fem.)</option>
+                        </select>
+                      </label>
+                      <label class="toggle-chip">
+                        <input type="checkbox" id="toggle-compare-watch-cfg" checked />
+                        <span>Mostrar sesgo de zonas por defecto del reloj</span>
+                      </label>
+                    </div>
+
+                    <div class="algo-vs-grid">
+                      <div class="vs-box vs-watch">
+                        <span class="vs-kicker">Algoritmo cerrado del reloj</span>
+                        <strong id="algo-watch-name">—</strong>
+                        <div class="vs-value" id="algo-watch-val">—</div>
+                        <p id="algo-watch-problem"></p>
+                      </div>
+                      <div class="vs-box vs-open">
+                        <span class="vs-kicker">Algoritmo abierto (investigación)</span>
+                        <strong id="algo-open-name">—</strong>
+                        <div class="vs-value" id="algo-open-val">—</div>
+                        <p id="algo-open-feedback"></p>
+                      </div>
+                    </div>
+
+                    <div class="chart-stage" id="chart-algo-compare"></div>
+
+                    <div class="audit-checks-box">
+                      <span class="audit-kicker">Auditoría de validez y límites reales</span>
+                      <ul id="algo-audit-list" class="clean-list"></ul>
+                    </div>
+                  </div>
+                </div>
+              </article>
+            </section>
+
+            <!-- Curvas Autonómica (HRV+rHR+SWC) y Estrés/PAI -->
+            <div class="charts-grid">
+              <article class="card chart-card">
+                <header class="card-header">
+                  <div>
+                    <h3>Recuperación autonómica (HRV + rHR + SWC)</h3>
+                    <p class="card-sub" id="recovery-readout">Curvas suaves, banda SWC provisional y carga diaria</p>
+                  </div>
+                  <div class="legend" aria-hidden="true">
+                    <span><i class="swatch sw-cyan"></i>HRV</span>
+                    <span><i class="swatch sw-coral"></i>rHR</span>
+                    <span><i class="swatch sw-amber"></i>Carga</span>
+                  </div>
+                </header>
+                <div class="chart-stage" id="chart-recovery"></div>
+                <footer class="card-footer muted" id="chart-recovery-note"></footer>
+              </article>
+
+              <article class="card chart-card">
+                <header class="card-header">
+                  <div>
+                    <h3>Estrés diario y PAI semanal</h3>
+                    <p class="card-sub">Promedio Zepp* con filtro de cobertura horaria (&lt;16 h = parcial) y PAI*</p>
+                  </div>
+                  <div class="legend" aria-hidden="true">
+                    <span><i class="swatch sw-teal"></i>Estrés</span>
+                    <span><i class="swatch sw-amber"></i>PAI</span>
+                  </div>
+                </header>
+                <div class="chart-stage" id="chart-stress-pai"></div>
+                <footer class="card-footer muted" id="chart-stress-pai-note"></footer>
+              </article>
+            </div>
+
+            <!-- Contraste Integral (Reglas deterministas + Auditoría Independiente) -->
+            <div class="contrast-grid">
+              <article class="card contrast-card">
+                <header class="card-header">
+                  <div>
+                    <h3>Síntesis determinista local</h3>
+                    <p class="card-sub">Reglas reproducibles en cada sincronización</p>
+                  </div>
+                  <span id="local-status-badge" class="badge badge-info">Evaluando…</span>
+                </header>
+                <p id="local-headline" class="hero-headline"></p>
+                <div id="local-cards" class="signal-stack"></div>
+              </article>
+
+              <article class="card contrast-card agent-card">
+                <header class="card-header">
+                  <div>
+                    <h3>Auditoría biométrica independiente</h3>
+                    <p class="card-sub" id="agent-meta">Dictamen estructurado desde data/agent_audit.json</p>
+                  </div>
+                  <div class="agent-badges">
+                    <span id="agent-status-badge" class="badge badge-info">—</span>
+                    <span id="agent-conf-badge" class="badge badge-info">—</span>
+                  </div>
+                </header>
+
+                <p id="agent-headline" class="hero-headline"></p>
+                <p id="agent-summary" class="agent-summary"></p>
+
+                <div class="accordion-group">
+                  <details class="guide-box" open>
+                    <summary>Hallazgos al contrastar todas las señales</summary>
+                    <div id="agent-findings" class="agent-findings"></div>
+                  </details>
+
+                  <details class="guide-box">
+                    <summary>Recomendaciones prudentes (próximas 24–48 h)</summary>
+                    <ul id="agent-recs" class="clean-list"></ul>
+                  </details>
+
+                  <details class="guide-box">
+                    <summary>Sesgos, límites del reloj y qué falta confirmar</summary>
+                    <ul id="agent-risks" class="clean-list"></ul>
+                  </details>
+                </div>
+              </article>
+            </div>
+
+            <!-- Diario rápido con Curva Subjetiva + Tabla Completa -->
+            <div class="two-col-section">
+              <article class="card form-card">
+                <header class="card-header">
+                  <div>
+                    <h3>Diario rápido y curva subjetiva</h3>
+                    <p class="card-sub">Sincronizado con la fecha seleccionada · guardado local 0600 en journal.json</p>
+                  </div>
+                  <div class="legend" aria-hidden="true">
+                    <span><i class="swatch sw-emerald"></i>Ánimo</span>
+                    <span><i class="swatch sw-coral"></i>RPE</span>
+                  </div>
+                </header>
+
+                <div class="chart-stage chart-stage-compact" id="chart-journal"></div>
+
+                <form id="journal-form" class="journal-form" novalidate>
+                  <div class="form-row-2">
+                    <div class="field">
+                      <label for="j-date">Fecha</label>
+                      <span id="j-date-hint" class="hint">Sincronizada con el día seleccionado</span>
+                      <input
+                        type="date"
+                        id="j-date"
+                        name="date"
+                        required
+                        aria-describedby="j-date-hint"
+                        data-error="j-date-error"
+                      />
+                      <div id="j-date-error" class="error-msg">
+                        <span role="img" aria-label="Error">⚠</span> Selecciona una fecha válida (AAAA-MM-DD).
+                      </div>
+                    </div>
+
+                    <div class="field">
+                      <label for="j-pre-time">Hora pre-entreno / cafeína</label>
+                      <span id="j-pre-time-hint" class="hint">Opcional · formato 24 h (ej. 16:30)</span>
+                      <input
+                        type="time"
+                        id="j-pre-time"
+                        name="preworkout_time"
+                        aria-describedby="j-pre-time-hint"
+                        data-error="j-pre-time-error"
+                      />
+                      <div id="j-pre-time-error" class="error-msg">
+                        <span role="img" aria-label="Error">⚠</span> Ingresa una hora válida en formato HH:MM.
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="field">
+                    <label for="j-pre">Pre-entreno o estimulante</label>
+                    <span id="j-pre-hint" class="hint">Ej.: Ninguno · 1 café · suplemento pre-entreno</span>
+                    <input
+                      type="text"
+                      id="j-pre"
+                      name="preworkout"
+                      maxlength="80"
+                      placeholder="Ej.: Ninguno"
+                      aria-describedby="j-pre-hint"
+                      data-error="j-pre-error"
+                    />
+                    <div id="j-pre-error" class="error-msg">
+                      <span role="img" aria-label="Error">⚠</span> Máximo 80 caracteres.
+                    </div>
+                  </div>
+
+                  <div class="form-row-2">
+                    <div class="field">
+                      <label for="j-feel">Sensación al despertar (1–10)</label>
+                      <span id="j-feel-hint" class="hint">1 = agotado · 10 = totalmente recuperado</span>
+                      <input
+                        type="number"
+                        id="j-feel"
+                        name="morning_feel"
+                        min="1"
+                        max="10"
+                        step="1"
+                        inputmode="numeric"
+                        placeholder="1–10"
+                        aria-describedby="j-feel-hint"
+                        data-error="j-feel-error"
+                      />
+                      <div id="j-feel-error" class="error-msg">
+                        <span role="img" aria-label="Error">⚠</span> Usa un número entero entre 1 y 10.
+                      </div>
+                    </div>
+
+                    <div class="field">
+                      <label for="j-rpe">Esfuerzo del entreno RPE (1–10)</label>
+                      <span id="j-rpe-hint" class="hint">Opcional · 1 = muy suave · 10 = máximo</span>
+                      <input
+                        type="number"
+                        id="j-rpe"
+                        name="rpe"
+                        min="1"
+                        max="10"
+                        step="1"
+                        inputmode="numeric"
+                        placeholder="1–10"
+                        aria-describedby="j-rpe-hint"
+                        data-error="j-rpe-error"
+                      />
+                      <div id="j-rpe-error" class="error-msg">
+                        <span role="img" aria-label="Error">⚠</span> Usa un número entero entre 1 y 10.
+                      </div>
+                    </div>
+                  </div>
+
+                  <div class="field">
+                    <label for="j-notes">Notas breves</label>
+                    <span id="j-notes-hint" class="hint">Síntomas, fatiga muscular, cena tarde, calidad de sueño</span>
+                    <textarea
+                      id="j-notes"
+                      name="notes"
+                      rows="2"
+                      maxlength="400"
+                      placeholder="Ej.: Ligera fatiga en piernas tras la sesión de ayer"
+                      aria-describedby="j-notes-hint"
+                      data-error="j-notes-error"
+                    ></textarea>
+                    <div id="j-notes-error" class="error-msg">
+                      <span role="img" aria-label="Error">⚠</span> Máximo 400 caracteres.
+                    </div>
+                  </div>
+
+                  <div class="form-actions">
+                    <button type="submit" class="btn btn-primary" id="btn-save-journal">
+                      Guardar registro
+                    </button>
+                    <span id="journal-status" class="form-status" role="status" aria-live="polite"></span>
+                  </div>
+                </form>
+              </article>
+
+              <article class="card table-card">
+                <header class="card-header">
+                  <div>
+                    <h3>Registro completo día a día</h3>
+                    <p class="card-sub">Haz clic en cualquier fecha para seleccionarla en todo el panel</p>
+                  </div>
+                </header>
+                <div tabindex="0" role="region" aria-labelledby="daily-table-caption" class="table-wrapper">
+                  <table id="daily-table" class="data-table daily-table">
+                    <caption id="daily-table-caption" class="visually-hidden">Resumen biométrico diario</caption>
+                    <thead>
+                      <tr>
+                        <th scope="col">Fecha</th>
+                        <th scope="col">Sueño</th>
+                        <th scope="col">Pts*</th>
+                        <th scope="col">rHR</th>
+                        <th scope="col">HRV</th>
+                        <th scope="col">SpO₂</th>
+                        <th scope="col">Estrés*</th>
+                        <th scope="col">Carga</th>
+                        <th scope="col">Pasos</th>
+                      </tr>
+                    </thead>
+                    <tbody id="daily-tbody"></tbody>
+                  </table>
+                </div>
+              </article>
+            </div>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <footer class="page-footer">
+      <p>
+        <strong>Nota de rigor:</strong> Los valores marcados con <code>*</code> son algoritmos propietarios cerrados del Amazfit Bip 6 o Intervals.icu. Los algoritmos abiertos (Banister 1991, Plews 2012/2014, Buchheit 2014, Windred 2024) se calculan localmente sobre tus datos crudos y muestran explícitamente sus límites de muestra y sensor óptico. La frecuencia respiratoria no es exportada por el reloj actual. El Bip 6 no es un dispositivo médico. Cero GPS, cero nube externa.
+      </p>
+    </footer>
+
+    <div id="chart-tooltip" class="chart-tooltip" role="tooltip" hidden></div>
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+    <script nonce="__CSP_NONCE__" type="module" src="/static/app.js"></script>
+  </body>
+</html>

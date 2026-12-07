@@ -1,0 +1,457 @@
+#!/usr/bin/env python3
+"""Pruebas unitarias y de seguridad HTTP con fixtures sinteticos (sin datos personales)."""
+
+from __future__ import annotations
+
+from datetime import datetime
+import http.client
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+import tempfile
+import threading
+import unittest
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from common_utils import GPS_BLOCKED_KEYS  # noqa: E402
+from dashboard.algorithms import _load_stream_map  # noqa: E402
+from dashboard.metrics import build_overview, load_activity_detail, save_journal_entry  # noqa: E402
+from dashboard.server import LocalDashboardServer, make_handler  # noqa: E402
+
+
+def _find_gps_keys(node: object, path: str = "") -> list[str]:
+    hits: list[str] = []
+    if isinstance(node, dict):
+        for k, v in node.items():
+            kl = str(k).lower()
+            cur = f"{path}.{k}" if path else str(k)
+            if kl in GPS_BLOCKED_KEYS:
+                hits.append(cur)
+            hits.extend(_find_gps_keys(v, cur))
+    elif isinstance(node, list):
+        for idx, item in enumerate(node):
+            hits.extend(_find_gps_keys(item, f"{path}[{idx}]"))
+    return hits
+
+
+def _build_synthetic_data_dir(base: Path) -> None:
+    """Genera un dataset sintetico completo (wellness, actividades, streams ~1 Hz y snapshots)."""
+    (base / "intervals_streams").mkdir(parents=True, exist_ok=True)
+    (base / "watch_snapshots").mkdir(parents=True, exist_ok=True)
+
+    wellness = {
+        "fetched_at": "2025-05-04T10:30:00-05:00",
+        "items": [
+            {
+                "id": "2025-05-01",
+                "sleepSecs": 27000,
+                "sleepScore": 84,
+                "restingHR": 52,
+                "hrv": 90.0,
+                "steps": 6200,
+                "ctl": 12.0,
+                "atl": 14.0,
+                "respiration": None,
+                "latlng": [[1.23, -4.56]],
+            },
+            {
+                "id": "2025-05-02",
+                "sleepSecs": 19800,
+                "sleepScore": 68,
+                "restingHR": 55,
+                "hrv": 78.0,
+                "steps": 7500,
+                "ctl": 12.5,
+                "atl": 18.0,
+                "respiration": None,
+            },
+            {
+                "id": "2025-05-03",
+                "sleepSecs": 28800,
+                "sleepScore": 86,
+                "restingHR": 53,
+                "hrv": 88.0,
+                "steps": 8100,
+                "ctl": 13.0,
+                "atl": 17.5,
+                "respiration": None,
+            },
+            {
+                "id": "2025-05-04",
+                "sleepSecs": 27000,
+                "sleepScore": 82,
+                "restingHR": 57,
+                "hrv": None,
+                "steps": 3100,
+                "ctl": 14.2,
+                "atl": 24.0,
+                "respiration": None,
+            },
+        ],
+    }
+    (base / "intervals_wellness.json").write_text(json.dumps(wellness), encoding="utf-8")
+
+    activities = {
+        "fetched_at": "2025-05-04T10:30:00-05:00",
+        "items": [
+            {
+                "id": "syn_run_01",
+                "start_date_local": "2025-05-03T19:30:00",
+                "type": "Run",
+                "name": "Trote sintetico 5k",
+                "moving_time": 1800,
+                "elapsed_time": 1800,
+                "distance": 5000.0,
+                "average_speed": 2.78,
+                "average_heartrate": 162,
+                "max_heartrate": 190,
+                "average_cadence": 84.0,
+                "calories": 380,
+                "icu_training_load": 54.0,
+                "trimp": 92.0,
+                "start_latlng": [10.0, -70.0],
+            },
+            {
+                "id": "syn_wt_01",
+                "start_date_local": "2025-05-01T18:00:00",
+                "type": "WeightTraining",
+                "name": "Fuerza sintetica",
+                "moving_time": 2400,
+                "elapsed_time": 2400,
+                "distance": 0.0,
+                "average_heartrate": 115,
+                "max_heartrate": 148,
+                "calories": 210,
+                "icu_training_load": 20.0,
+                "trimp": 25.0,
+            },
+        ],
+    }
+    (base / "intervals_activities.json").write_text(json.dumps(activities), encoding="utf-8")
+
+    # Stream ~1 Hz sintetico para carrera (con deriva y leve desacople Pa:Hr)
+    t_run = list(range(0, 1800))
+    hr_run = [154 if i < 900 else 170 for i in t_run]
+    hr_run[-1] = 190
+    vel_run = [2.85 if i < 900 else 2.72 for i in t_run]
+    cad_run = [84 for _ in t_run]
+    (base / "intervals_streams" / "syn_run_01.json").write_text(
+        json.dumps(
+            {
+                "streams": [
+                    {"type": "time", "data": t_run},
+                    {"type": "heartrate", "data": hr_run},
+                    {"type": "velocity_smooth", "data": vel_run},
+                    {"type": "cadence", "data": cad_run},
+                    {"type": "latlng", "data": [[0, 0]]},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    t_wt = list(range(0, 1200))
+    hr_wt = [115 for _ in t_wt]
+    (base / "intervals_streams" / "syn_wt_01.json").write_text(
+        json.dumps(
+            {
+                "streams": [
+                    {"type": "time", "data": t_wt},
+                    {"type": "heartrate", "data": hr_wt},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Timestamps locales exactos para SpO2 nocturno el 2025-05-04 (01:00..08:30)
+    midnight_04 = datetime(2025, 5, 4, 0, 0).timestamp()
+    spo2_pts = [
+        {"time": int(midnight_04 + (70 + i * 30) * 60), "spo2": 96 + (i % 3)}
+        for i in range(12)
+    ]
+    # Incluir un timestamp fuera de rango para verificar defensa _safe_fromtimestamp
+    spo2_pts.append({"time": 99999999999999, "spo2": 95})
+
+    stages_04 = [
+        {"model": 4, "start": 1500, "stop": 1560},  # 01:00-02:00 light
+        {"model": 5, "start": 1561, "stop": 1640},  # 02:01-03:20 deep
+        {"model": 7, "start": 1641, "stop": 1710},  # 03:21-04:30 rem
+        {"model": 4, "start": 1711, "stop": 1820},  # 04:31-06:20 light
+        {"model": 8, "start": 1821, "stop": 1835},  # 06:21-06:35 wake
+        {"model": 7, "start": 1836, "stop": 1950},  # 06:36-08:30 rem
+    ]
+    stage_consts = {"LIGHT_STAGE": 4, "DEEP_STAGE": 5, "REM_STAGE": 7, "WAKE_STAGE": 8}
+
+    # Snapshot dia 03 (desfasado en heart_rate.today: faltan 20 min)
+    snap_03 = {
+        "received_at": "2025-05-03T09:00:00-05:00",
+        "payload": {
+            "app_version": "1.2.0",
+            "device": {"deviceName": "Amazfit Bip 6"},
+            "daily": {"steps": 1200, "steps_target": 8000, "calories": 120, "battery": 80},
+            "heart_rate": {
+                "last": 64,
+                "resting": 53,
+                "today": [55] * 520,  # esperado 540 -> faltan 20 min -> aligned False
+            },
+            "sleep": {
+                "info": {"totalTime": 480, "deepTime": 90, "startTime": 1460, "endTime": 1940, "score": 86},
+                "stage_constants": stage_consts,
+                "stages": stages_04,
+            },
+            "spo2": {"last_few_hour": []},
+            "stress": {"last_week": [0, 0, 0, 30, 32, 31, 35], "last_week_by_hour": [30] * 168},
+            "pai": {"total": 85, "last_week": [15, 10, 0, 20, 10, 15, 15]},
+            "workout": {
+                "status": {"vo2Max": 45, "trainingLoad": 50, "fullRecoveryTime": 24},
+                "hr_zones": {"rest": 65, "range": [120, 140, 160, 180, 199]},
+            },
+        },
+    }
+    (base / "watch_snapshots" / "2025-05-03_090000.json").write_text(json.dumps(snap_03), encoding="utf-8")
+
+    # Snapshot dia 04 (alineado 1:1 -> 540 min exactos a las 09:00)
+    snap_04 = {
+        "received_at": "2025-05-04T09:00:00-05:00",
+        "payload": {
+            "app_version": "1.2.0",
+            "device": {"deviceName": "Amazfit Bip 6"},
+            "daily": {"steps": 3100, "steps_target": 8000, "calories": 240, "battery": 74},
+            "heart_rate": {
+                "last": 71,
+                "resting": 57,
+                "today": [58] * 540,
+            },
+            "sleep": {
+                "info": {"totalTime": 465, "deepTime": 80, "startTime": 1500, "endTime": 1950, "score": 82},
+                "stage_constants": stage_consts,
+                "stages": stages_04,
+            },
+            "spo2": {"last_few_hour": spo2_pts},
+            "stress": {"last_week": [0, 0, 30, 32, 31, 35, 42], "last_week_by_hour": [35] * 156 + [0] * 12},
+            "pai": {"total": 110, "last_week": [25, 15, 10, 0, 20, 10, 15]},
+            "workout": {
+                "status": {"vo2Max": 45, "trainingLoad": 90, "fullRecoveryTime": 48},
+                "hr_zones": {"rest": 65, "range": [120, 140, 160, 180, 199]},
+            },
+            "longitude": -73.0,
+        },
+    }
+    (base / "watch_snapshots" / "2025-05-04_090000.json").write_text(json.dumps(snap_04), encoding="utf-8")
+    (base / "watch_latest.json").write_text(json.dumps(snap_04), encoding="utf-8")
+
+
+class DashboardMetricsTests(unittest.TestCase):
+    def test_synthetic_overview_algorithms_and_cross_analysis(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            data_dir = Path(td)
+            _build_synthetic_data_dir(data_dir)
+            ov = build_overview(data_dir)
+
+            self.assertEqual(_find_gps_keys(ov), [])
+            by_day = {d["date"]: d for d in ov["daily_series"]}
+            self.assertIn("2025-05-04", by_day)
+            d04 = by_day["2025-05-04"]
+            self.assertEqual(d04["sleep_net_min"], 450)
+            self.assertEqual(d04["rhr"], 57)
+            self.assertTrue(d04["hr_aligned"])
+            self.assertFalse(by_day["2025-05-03"]["hr_aligned"])
+            self.assertEqual(d04["spo2_sleep"]["lt90"], 0)
+            self.assertGreaterEqual(d04["spo2_sleep"]["count"], 10)
+
+            # Vista nocturna multimodal + respiracion honesta (null)
+            sd04 = ov["sleep_diagnostics"]["by_day"]["2025-05-04"]
+            self.assertEqual(len(sd04["meters"]), 5)
+            self.assertGreater(len(sd04["night_hr_points"]), 50)
+            self.assertGreater(len(sd04["night_spo2_points"]), 5)
+            self.assertFalse(sd04["respiration"]["available"])
+
+            # Auditoria de 4 algoritmos abiertos
+            algos = {a["id"]: a for a in ov["algorithm_audit"]["algorithms"]}
+            self.assertEqual(set(algos.keys()), {"load", "autonomic", "sleep_regularity", "signal_quality"})
+            calib = algos["load"]["calibration"]
+            self.assertEqual(calib["watch_rhr_cfg"], 65)
+            self.assertLess(calib["rhr_real_mean"], calib["watch_rhr_cfg"])
+            self.assertLess(calib["overall_bias_pct"], 0.0)
+            run_cmp = next(a for a in algos["load"]["activities"] if a["id"] == "syn_run_01")
+            self.assertGreater(run_cmp["banister_real_m"], run_cmp["banister_watch_cfg"])
+            self.assertIsNotNone(run_cmp["pahr"])
+            self.assertGreater(run_cmp["pahr"]["pahr_pct"], 10.0)
+            self.assertIsNotNone(algos["autonomic"]["stats"]["swc_lo_ms"])
+            self.assertFalse(algos["signal_quality"]["stats"]["respiration_available"])
+
+            # Retroalimentacion cruzada T-1 -> Noche y Hoy + Foco Trote
+            cross = ov["cross_analysis"]
+            types_map = {wt["type"]: wt for wt in cross["by_workout_type"]}
+            self.assertIn("Run", types_map)
+            self.assertIn("WeightTraining", types_map)
+            self.assertTrue(types_map["Run"]["is_running"])
+            self.assertTrue(types_map["WeightTraining"]["ppg_caveat"])
+
+            rf = cross["running_focus"]
+            self.assertIsNotNone(rf)
+            self.assertEqual(rf["activity_id"], "syn_run_01")
+            self.assertEqual(rf["next_night"]["date"], "2025-05-04")
+            self.assertEqual(rf["next_night"]["rhr_delta"], 4)
+            self.assertTrue(rf["next_night"]["was_running"])
+
+            groups = {g["category"]: g for g in cross["groups_comparison"]}
+            self.assertEqual(groups["run"]["n"], 1)
+            self.assertEqual(groups["other"]["n"], 1)
+
+            # Veredicto ejecutivo compuesto
+            ev = ov["executive_verdict"]
+            self.assertTrue(15 <= ev["readiness_score"] <= 98)
+            self.assertEqual(len(ev["cards"]), 3)
+
+            # Detalle de actividad y rechazo de path traversal
+            detail = load_activity_detail(data_dir, "syn_run_01")
+            self.assertIsNotNone(detail)
+            assert detail is not None
+            self.assertEqual(_find_gps_keys(detail), [])
+            self.assertEqual(detail["hr_max"], 190)
+            self.assertGreater(detail["drift"]["delta_hr"], 10.0)
+
+            self.assertEqual(_load_stream_map(data_dir, "../intervals_wellness"), {})
+            self.assertIsNone(load_activity_detail(data_dir, "../intervals_wellness"))
+
+    def test_journal_validation_and_0600_perms(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ddir = Path(td)
+            res = save_journal_entry(
+                ddir,
+                {
+                    "date": "2025-05-04",
+                    "preworkout": "Ninguno",
+                    "preworkout_time": "08:30",
+                    "morning_feel": 7,
+                    "rpe": 8,
+                    "notes": "Piernas cargadas",
+                },
+            )
+            self.assertEqual(res["total_entries"], 1)
+            jpath = ddir / "journal.json"
+            self.assertEqual(stat.S_IMODE(os.stat(jpath).st_mode), 0o600)
+
+            with self.assertRaises(ValueError):
+                save_journal_entry(ddir, {"date": "2025-13-40", "morning_feel": 5})
+            with self.assertRaises(ValueError):
+                save_journal_entry(ddir, {"date": "2025-05-04", "morning_feel": 11})
+            with self.assertRaises(ValueError):
+                save_journal_entry(ddir, {"date": "2025-05-04", "morning_feel": True})
+            with self.assertRaises(ValueError):
+                save_journal_entry(ddir, {"date": "2025-05-04", "rpe": False})
+            with self.assertRaises(ValueError):
+                save_journal_entry(ddir, {"date": "2025-05-04", "preworkout_time": "25:99"})
+
+
+class DashboardServerSecurityTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.data_dir = Path(self.tmp.name)
+        self.csrf = "test-csrf-token-1234567890"
+        self.stop_event = threading.Event()
+        self.server = LocalDashboardServer(("127.0.0.1", 0), make_handler(self.data_dir, 0, self.csrf, self.stop_event))
+        self.port = self.server.server_address[1]
+        self.server.RequestHandlerClass = make_handler(self.data_dir, self.port, self.csrf, self.stop_event)
+        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+        self.thread.start()
+
+    def tearDown(self) -> None:
+        self.stop_event.set()
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp.cleanup()
+
+    def _req(
+        self,
+        method: str,
+        path: str,
+        headers: dict[str, str] | None = None,
+        body: bytes | None = None,
+    ) -> tuple[int, dict[str, str], bytes]:
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        hdrs = {"Host": f"127.0.0.1:{self.port}"}
+        if headers:
+            hdrs.update(headers)
+        conn.request(method, path, body=body, headers=hdrs)
+        resp = conn.getresponse()
+        data = resp.read()
+        resp_hdrs = {k.lower(): v for k, v in resp.getheaders()}
+        conn.close()
+        return resp.status, resp_hdrs, data
+
+    def test_index_security_headers_and_placeholders(self) -> None:
+        status, hdrs, body = self._req("GET", "/")
+        self.assertEqual(status, 200)
+        html = body.decode("utf-8")
+        self.assertNotIn("__CSP_NONCE__", html)
+        self.assertNotIn("__CSRF_TOKEN__", html)
+        self.assertIn(self.csrf, html)
+        csp = hdrs.get("content-security-policy", "")
+        self.assertIn("require-trusted-types-for 'script'", csp)
+        self.assertIn("frame-ancestors 'none'", csp)
+        self.assertEqual(hdrs.get("x-frame-options"), "DENY")
+        self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
+        self.assertEqual(hdrs.get("cross-origin-resource-policy"), "same-origin")
+
+    def test_host_rebinding_ipv6_and_fetch_metadata(self) -> None:
+        status, _, _ = self._req("GET", "/api/overview", headers={"Host": f"evil.example:{self.port}"})
+        self.assertEqual(status, 403)
+
+        status_v6, _, _ = self._req("GET", "/api/health", headers={"Host": f"[::1]:{self.port}"})
+        self.assertEqual(status_v6, 200)
+
+        status, _, _ = self._req("GET", "/api/overview", headers={"Sec-Fetch-Site": "cross-site"})
+        self.assertEqual(status, 403)
+
+        status, _, _ = self._req("GET", "/static/../server.py")
+        self.assertEqual(status, 404)
+
+    def test_csrf_and_origin_enforced_on_post(self) -> None:
+        payload = json.dumps({"date": "2025-05-04", "morning_feel": 8}).encode("utf-8")
+        st1, _, _ = self._req("POST", "/api/journal", body=payload)
+        self.assertEqual(st1, 403)
+
+        st2, _, _ = self._req(
+            "POST",
+            "/api/journal",
+            headers={"Origin": "https://attacker.example", "X-CSRF-Token": self.csrf},
+            body=payload,
+        )
+        self.assertEqual(st2, 403)
+
+        st3, _, data = self._req(
+            "POST",
+            "/api/journal",
+            headers={
+                "Origin": f"http://127.0.0.1:{self.port}",
+                "X-CSRF-Token": self.csrf,
+                "Content-Type": "application/json",
+            },
+            body=payload,
+        )
+        self.assertEqual(st3, 200)
+        self.assertTrue(json.loads(data.decode("utf-8"))["ok"])
+
+        st4, _, _ = self._req("POST", "/api/agent-brief")
+        self.assertEqual(st4, 403)
+        st5, _, bdata = self._req(
+            "POST",
+            "/api/agent-brief",
+            headers={"Origin": f"http://127.0.0.1:{self.port}", "X-CSRF-Token": self.csrf},
+        )
+        self.assertEqual(st5, 200)
+        bres = json.loads(bdata.decode("utf-8"))
+        self.assertTrue(bres["ok"])
+        self.assertEqual(stat.S_IMODE(os.stat(self.data_dir / "latest_brief.md").st_mode), 0o600)
+
+
+if __name__ == "__main__":
+    unittest.main()

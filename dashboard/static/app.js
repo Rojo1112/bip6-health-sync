@@ -1,0 +1,3096 @@
+// BioSync Local · Laboratorio biométrico interactivo (Negro OLED, curvas suaves, auditoría abierta)
+// Cero dependencias externas, cero innerHTML, cero atributos style inline (CSP + Trusted Types 100%).
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+const CSRF_TOKEN =
+  document.querySelector('meta[name="csrf-token"]')?.getAttribute("content") || "";
+
+const state = {
+  overview: null,
+  activeTabId: "main-panel-verdict",
+  selectedDay: null,
+  selectedActivityId: null,
+  selectedActivityDetail: null,
+  selectedAlgoId: "load",
+  banisterCoef: "m",       // "m" (k=1.92, Y=0.64) | "f" (k=1.67, Y=0.86)
+  compareWatchCfg: true,
+  showCadence: true,
+  nightShowStages: true,
+  nightShowHr: true,
+  nightShowSpo2: true,
+  motionPaused: false,
+  toastTimer: null,
+};
+
+function isMotionPaused() {
+  return state.motionPaused || window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+}
+
+// -------------------- Utilidades DOM / SVG seguras --------------------
+
+function el(tag, attrs = {}, children = []) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v === null || v === undefined || v === false) continue;
+    if (k === "class") node.className = String(v);
+    else if (k === "text") node.textContent = String(v);
+    else if (k === "dataset" && typeof v === "object") {
+      for (const [dk, dv] of Object.entries(v)) {
+        if (dv !== null && dv !== undefined) node.dataset[dk] = String(dv);
+      }
+    } else if (k.startsWith("on") && typeof v === "function") {
+      node.addEventListener(k.slice(2), v);
+    } else {
+      node.setAttribute(k, String(v));
+    }
+  }
+  const list = Array.isArray(children) ? children : [children];
+  for (const child of list) {
+    if (child === null || child === undefined || child === false) continue;
+    node.append(typeof child === "string" ? document.createTextNode(child) : child);
+  }
+  return node;
+}
+
+function svgEl(tag, attrs = {}, children = []) {
+  const node = document.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v === null || v === undefined) continue;
+    if (k === "delayMs") {
+      node.style.animationDelay = `${v}ms`;
+    } else {
+      node.setAttribute(k, String(v));
+    }
+  }
+  for (const child of children) {
+    if (child) node.append(child);
+  }
+  return node;
+}
+
+/** Convierte puntos [{x, y}] en una curva Catmull-Rom suavizada (cubic Bezier SVG). */
+function smoothPath(coords, tension = 0.22) {
+  if (!coords.length) return "";
+  if (coords.length === 1) return `M ${coords[0].x.toFixed(1)} ${coords[0].y.toFixed(1)}`;
+  let d = `M ${coords[0].x.toFixed(1)} ${coords[0].y.toFixed(1)}`;
+  for (let i = 0; i < coords.length - 1; i++) {
+    const p0 = coords[Math.max(0, i - 1)];
+    const p1 = coords[i];
+    const p2 = coords[i + 1];
+    const p3 = coords[Math.min(coords.length - 1, i + 2)];
+    const c1x = p1.x + (p2.x - p0.x) * tension;
+    const c1y = p1.y + (p2.y - p0.y) * tension;
+    const c2x = p2.x - (p3.x - p1.x) * tension;
+    const c2y = p2.y - (p3.y - p1.y) * tension;
+    d += ` C ${c1x.toFixed(1)} ${c1y.toFixed(1)}, ${c2x.toFixed(1)} ${c2y.toFixed(1)}, ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}`;
+  }
+  return d;
+}
+
+function animateSvgPath(pathNode, durationMs = 660) {
+  if (isMotionPaused() || typeof pathNode.getTotalLength !== "function") return;
+  requestAnimationFrame(() => {
+    try {
+      const len = pathNode.getTotalLength();
+      if (!Number.isFinite(len) || len <= 0) return;
+      pathNode.style.strokeDasharray = `${len}`;
+      pathNode.style.strokeDashoffset = `${len}`;
+      const anim = pathNode.animate(
+        [{ strokeDashoffset: len }, { strokeDashoffset: 0 }],
+        { duration: durationMs, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "forwards" }
+      );
+      anim.onfinish = () => {
+        pathNode.style.strokeDasharray = "";
+        pathNode.style.strokeDashoffset = "";
+      };
+    } catch (_err) {
+      // ignorar si el SVG fue sustituido
+    }
+  });
+}
+
+/** Agrega crosshair vertical interactivo que sigue el puntero sobre una curva SVG. */
+function attachScrubber(svg, plot, items, xOf, yOf, colorVar, onPick, onLeave) {
+  if (!items.length) return;
+  const line = svgEl("line", {
+    x1: plot.l,
+    y1: plot.t,
+    x2: plot.l,
+    y2: plot.t + plot.ih,
+    class: "chart-crosshair",
+    opacity: "0",
+  });
+  const dot = svgEl("circle", {
+    cx: plot.l,
+    cy: plot.t,
+    r: 5,
+    fill: colorVar,
+    stroke: "var(--surface)",
+    "stroke-width": "2",
+    opacity: "0",
+    "pointer-events": "none",
+  });
+  const overlay = svgEl("rect", {
+    x: plot.l,
+    y: plot.t,
+    width: plot.iw,
+    height: plot.ih,
+    fill: "transparent",
+    class: "chart-hit",
+  });
+
+  const handleMove = (ev) => {
+    const rect = svg.getBoundingClientRect();
+    if (!rect.width) return;
+    const vb = svg.viewBox.baseVal;
+    const sx = ((ev.clientX - rect.left) / rect.width) * vb.width;
+    let best = items[0];
+    let bestDist = Infinity;
+    for (const it of items) {
+      const d = Math.abs(xOf(it) - sx);
+      if (d < bestDist) {
+        bestDist = d;
+        best = it;
+      }
+    }
+    const cx = xOf(best);
+    const cy = yOf(best);
+    line.setAttribute("x1", cx.toFixed(1));
+    line.setAttribute("x2", cx.toFixed(1));
+    line.setAttribute("opacity", "0.85");
+    dot.setAttribute("cx", cx.toFixed(1));
+    dot.setAttribute("cy", cy.toFixed(1));
+    dot.setAttribute("opacity", "1");
+    onPick(best, ev.clientX, ev.clientY);
+  };
+
+  overlay.addEventListener("pointerenter", handleMove);
+  overlay.addEventListener("pointermove", handleMove);
+  overlay.addEventListener("pointerleave", () => {
+    line.setAttribute("opacity", "0");
+    dot.setAttribute("opacity", "0");
+    hideTooltip();
+    if (onLeave) onLeave();
+  });
+
+  svg.append(line, dot, overlay);
+}
+
+// -------------------- Formateo --------------------
+
+function fmtMin(m) {
+  if (typeof m !== "number" || !Number.isFinite(m) || m <= 0) return "—";
+  const h = Math.floor(m / 60);
+  const rm = Math.round(m % 60);
+  return `${h}h ${String(rm).padStart(2, "0")}m`;
+}
+
+function fmtSec(s) {
+  if (typeof s !== "number" || !Number.isFinite(s) || s <= 0) return "—";
+  const m = Math.floor(s / 60);
+  const rs = Math.round(s % 60);
+  if (m >= 60) {
+    const h = Math.floor(m / 60);
+    return `${h}h ${String(m % 60).padStart(2, "0")}m`;
+  }
+  return `${m}m ${String(rs).padStart(2, "0")}s`;
+}
+
+function fmtPace(secPerKm) {
+  if (typeof secPerKm !== "number" || !Number.isFinite(secPerKm) || secPerKm <= 0) return "—";
+  const m = Math.floor(secPerKm / 60);
+  const s = Math.round(secPerKm % 60);
+  return `${m}:${String(s).padStart(2, "0")}/km`;
+}
+
+function fmtShortDate(iso) {
+  if (!iso || iso.length < 10) return iso || "—";
+  const parts = iso.slice(0, 10).split("-");
+  return `${parts[2]}/${parts[1]}`;
+}
+
+function fmtClockFromIso(iso) {
+  if (!iso) return "—";
+  return `${iso.slice(5, 10)} ${iso.slice(11, 16)}`;
+}
+
+function fmtRelMinToClock(relMin) {
+  const m = ((Math.round(relMin) % 1440) + 1440) % 1440;
+  return `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+}
+
+function fmtMinOfDay(minIdx) {
+  const m = Math.max(0, Math.round(minIdx));
+  return `${String(Math.floor(m / 60) % 24).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
+}
+
+// -------------------- Tooltip & Toast --------------------
+
+const tooltipNode = document.getElementById("chart-tooltip");
+const toastNode = document.getElementById("toast");
+
+function showTooltip(text, clientX, clientY) {
+  if (!tooltipNode) return;
+  tooltipNode.textContent = text;
+  tooltipNode.hidden = false;
+  const pad = 14;
+  const rect = tooltipNode.getBoundingClientRect();
+  let x = clientX + pad;
+  let y = clientY - rect.height - 10;
+  if (x + rect.width > window.innerWidth - 10) x = clientX - rect.width - pad;
+  if (y < 10) y = clientY + pad;
+  tooltipNode.style.left = `${Math.max(8, x)}px`;
+  tooltipNode.style.top = `${Math.max(8, y)}px`;
+}
+
+function hideTooltip() {
+  if (tooltipNode) tooltipNode.hidden = true;
+}
+
+function bindHoverTooltip(target, getText) {
+  target.classList.add("chart-hit");
+  target.setAttribute("tabindex", "0");
+  target.addEventListener("pointerenter", (ev) => showTooltip(getText(), ev.clientX, ev.clientY));
+  target.addEventListener("pointermove", (ev) => showTooltip(getText(), ev.clientX, ev.clientY));
+  target.addEventListener("pointerleave", hideTooltip);
+  target.addEventListener("focus", () => {
+    const r = target.getBoundingClientRect();
+    showTooltip(getText(), r.left + r.width / 2, r.top);
+  });
+  target.addEventListener("blur", hideTooltip);
+}
+
+function showToast(msg, durationMs = 4500) {
+  if (!toastNode) return;
+  toastNode.textContent = msg;
+  toastNode.hidden = false;
+  clearTimeout(state.toastTimer);
+  state.toastTimer = setTimeout(() => {
+    toastNode.hidden = true;
+  }, durationMs);
+}
+
+// -------------------- Tema (Negro OLED por defecto) & Control de Animación --------------------
+
+function initThemeAndMotion() {
+  const sel = document.getElementById("theme-select");
+  const saved = localStorage.getItem("biosync-theme") || "oled";
+
+  const applyTheme = (mode) => {
+    if (mode === "light" || mode === "system") {
+      document.documentElement.dataset.theme = mode;
+    } else {
+      document.documentElement.dataset.theme = "oled";
+    }
+    if (sel) sel.value = mode;
+  };
+
+  applyTheme(saved);
+  sel?.addEventListener("change", () => {
+    localStorage.setItem("biosync-theme", sel.value);
+    applyTheme(sel.value);
+  });
+
+  const motionBtn = document.getElementById("btn-motion-toggle");
+  const applyMotion = () => {
+    if (state.motionPaused) {
+      document.documentElement.dataset.motion = "paused";
+      if (motionBtn) motionBtn.textContent = "Reanudar animación";
+    } else {
+      delete document.documentElement.dataset.motion;
+      if (motionBtn) motionBtn.textContent = "Pausar animación";
+    }
+  };
+  applyMotion();
+  motionBtn?.addEventListener("click", () => {
+    state.motionPaused = !state.motionPaused;
+    applyMotion();
+  });
+}
+
+// -------------------- Validación accesible de formulario --------------------
+
+function initAccessibleFormValidation(form) {
+  if (!form) return;
+  const supportsUserInvalid = CSS.supports("selector(:user-invalid)");
+  const dirtyState = new WeakMap();
+  const flagged = new WeakSet();
+  const announced = new WeakSet();
+
+  const announcer = el("div", { "aria-live": "polite", class: "visually-hidden" });
+  document.body.append(announcer);
+  let announceTimer = null;
+  let announcedField = null;
+
+  const linkError = (input, shown) => {
+    const errorId = input.dataset.error;
+    if (!errorId) return;
+    const ids = (input.getAttribute("aria-describedby") || "")
+      .split(/\s+/)
+      .filter((id) => id && id !== errorId);
+    if (shown) ids.push(errorId);
+    if (ids.length) input.setAttribute("aria-describedby", ids.join(" "));
+    else input.removeAttribute("aria-describedby");
+  };
+
+  const announceError = (input) => {
+    const errNode = document.getElementById(input.dataset.error || "");
+    if (!errNode) return;
+    const lbl = input.labels?.[0]?.textContent?.trim();
+    clearTimeout(announceTimer);
+    announcer.textContent = "";
+    announcedField = input;
+    announceTimer = setTimeout(() => {
+      announcer.textContent = `${lbl ? `${lbl}: ` : ""}${errNode.textContent.trim()}`;
+    }, 350);
+  };
+
+  const syncField = (input, announce = false) => {
+    if (!input?.matches?.("input, select, textarea")) return;
+    let isInvalid;
+    if (supportsUserInvalid) {
+      isInvalid = input.matches(":user-invalid");
+    } else {
+      const st = dirtyState.get(input);
+      isInvalid = Boolean(st?.hasInteracted && st?.hasBlurred && !input.validity.valid);
+      input.classList.toggle("user-invalid-fallback", isInvalid);
+      input.classList.toggle("user-valid-fallback", Boolean(st?.hasBlurred && input.validity.valid));
+    }
+
+    if (isInvalid) {
+      if (announce && !announced.has(input)) {
+        announceError(input);
+        announced.add(input);
+      }
+      input.setAttribute("aria-invalid", "true");
+      linkError(input, true);
+      flagged.add(input);
+    } else if (flagged.has(input) || input.getAttribute("aria-invalid") !== "true") {
+      input.setAttribute("aria-invalid", "false");
+      linkError(input, false);
+      flagged.delete(input);
+      announced.delete(input);
+      if (announcedField === input) {
+        clearTimeout(announceTimer);
+        announcer.textContent = "";
+      }
+    }
+  };
+
+  form.querySelectorAll("input, select, textarea").forEach((ctrl) => {
+    ctrl.setAttribute("aria-invalid", "false");
+  });
+
+  form.addEventListener("blur", (e) => {
+    const t = e.target;
+    const st = dirtyState.get(t) || { hasInteracted: false, hasBlurred: false };
+    st.hasBlurred = true;
+    dirtyState.set(t, st);
+    syncField(t, true);
+  }, true);
+
+  form.addEventListener("input", (e) => {
+    const t = e.target;
+    const st = dirtyState.get(t) || { hasInteracted: false, hasBlurred: false };
+    st.hasInteracted = true;
+    dirtyState.set(t, st);
+    if (t.hasAttribute("aria-invalid")) syncField(t, false);
+  });
+
+  form.addEventListener("invalid", (e) => {
+    const t = e.target;
+    dirtyState.set(t, { hasInteracted: true, hasBlurred: true });
+    announced.add(t);
+    syncField(t, false);
+  }, true);
+}
+
+function activateMainTab(panelId, focusTab = false) {
+  const tablist = document.getElementById("main-tablist");
+  if (!tablist) return;
+  const tabs = [...tablist.querySelectorAll('[role="tab"]')];
+  const targetTab = tabs.find((t) => t.dataset.panel === panelId) || tabs[0];
+  if (!targetTab) return;
+
+  state.activeTabId = targetTab.dataset.panel;
+  tabs.forEach((tab) => {
+    const isSel = tab === targetTab;
+    tab.setAttribute("aria-selected", isSel ? "true" : "false");
+    tab.setAttribute("tabindex", isSel ? "0" : "-1");
+    const panel = document.getElementById(tab.dataset.panel);
+    if (panel) {
+      if (isSel) panel.removeAttribute("hidden");
+      else panel.setAttribute("hidden", "until-found");
+    }
+  });
+  if (focusTab) targetTab.focus();
+}
+
+function initMainTabs() {
+  const tablist = document.getElementById("main-tablist");
+  if (!tablist) return;
+  const tabs = [...tablist.querySelectorAll('[role="tab"]')];
+
+  tabs.forEach((tab, idx) => {
+    tab.addEventListener("click", () => {
+      activateMainTab(tab.dataset.panel, false);
+    });
+    tab.addEventListener("keydown", (ev) => {
+      let nextIdx = null;
+      if (ev.key === "ArrowRight") nextIdx = (idx + 1) % tabs.length;
+      else if (ev.key === "ArrowLeft") nextIdx = (idx - 1 + tabs.length) % tabs.length;
+      else if (ev.key === "Home") nextIdx = 0;
+      else if (ev.key === "End") nextIdx = tabs.length - 1;
+      if (nextIdx !== null) {
+        ev.preventDefault();
+        activateMainTab(tabs[nextIdx].dataset.panel, true);
+      }
+    });
+    const panel = document.getElementById(tab.dataset.panel);
+    panel?.addEventListener("beforematch", () => {
+      activateMainTab(tab.dataset.panel, false);
+    });
+  });
+
+  activateMainTab(state.activeTabId, false);
+}
+
+// -------------------- Navegación global de días + Monitor Cardíaco --------------------
+
+function getSelectedDayRow() {
+  const series = state.overview?.daily_series || [];
+  return series.find((d) => d.date === state.selectedDay) || series[series.length - 1] || null;
+}
+
+function setSelectedDay(dateStr) {
+  const series = state.overview?.daily_series || [];
+  if (!series.length) return;
+  const exists = series.some((d) => d.date === dateStr);
+  state.selectedDay = exists ? dateStr : series[series.length - 1].date;
+
+  renderDayNavigator(state.overview);
+  renderKpis(state.overview);
+  renderCrossAnalysis(state.overview);
+  renderSleepDeepSection(state.overview);
+  renderDayHrChart(state.overview);
+  renderRecoveryChart(state.overview);
+  renderSleepChart(state.overview);
+  renderDailyTable(state.overview);
+  populateJournalForm(state.selectedDay);
+}
+
+function renderDayNavigator(data) {
+  const series = data.daily_series || [];
+  const sel = document.getElementById("global-day-select");
+  const prevBtn = document.getElementById("btn-day-prev");
+  const nextBtn = document.getElementById("btn-day-next");
+  const badge = document.getElementById("selected-day-badge");
+
+  if (!series.length) return;
+  if (!state.selectedDay || !series.some((d) => d.date === state.selectedDay)) {
+    state.selectedDay = series[series.length - 1].date;
+  }
+
+  sel.replaceChildren(
+    ...[...series].reverse().map((d) => {
+      const tag = d.has_watch_snapshot ? "BioSync + Intervals" : d.sleep_net_min ? "Intervals" : "Parcial";
+      return el("option", {
+        value: d.date,
+        text: `${d.date} · ${tag}`,
+        selected: d.date === state.selectedDay ? "selected" : null,
+      });
+    })
+  );
+  sel.value = state.selectedDay;
+
+  const idx = series.findIndex((d) => d.date === state.selectedDay);
+  prevBtn.disabled = idx <= 0;
+  nextBtn.disabled = idx < 0 || idx >= series.length - 1;
+
+  const row = series[idx];
+  if (row?.has_watch_snapshot) {
+    badge.textContent = row.hr_aligned ? "BioSync 1:1 + Fases + SpO₂" : "BioSync (Fases + SpO₂)";
+    badge.className = "badge badge-ok";
+  } else if (row?.sleep_net_min) {
+    badge.textContent = "Solo resumen Intervals.icu";
+    badge.className = "badge badge-info";
+  } else {
+    badge.textContent = "Día sin sueño nocturno";
+    badge.className = "badge badge-warn";
+  }
+
+  // Monitor cardíaco animado al ritmo real medido
+  const dev = data.device || {};
+  const bpm = row?.sleep_hr?.mean && state.selectedDay !== data.today
+    ? Math.round(row.sleep_hr.mean)
+    : dev.hr_last || row?.rhr || dev.hr_resting || 60;
+  const period = Math.max(0.38, Math.min(1.5, 60 / Math.max(40, bpm)));
+  document.documentElement.style.setProperty("--hb-period", `${period.toFixed(2)}s`);
+
+  document.getElementById("live-hr-bpm").textContent = `${bpm} bpm`;
+  document.getElementById("live-hr-caption").textContent =
+    state.selectedDay === data.today
+      ? `Último reloj · rHR ${row?.rhr ?? dev.hr_resting ?? "—"}`
+      : `Pulso medio sueño ${fmtShortDate(state.selectedDay)} · rHR ${row?.rhr ?? "—"}`;
+}
+
+// -------------------- Estado de sync, KPIs y Contraste --------------------
+
+function renderSyncStrip(data) {
+  const meta = document.getElementById("sync-meta");
+  const alertsBox = document.getElementById("alerts-container");
+  const s = data.sync_status;
+  const dev = data.device;
+
+  document.getElementById("device-name").textContent =
+    dev.app_version ? `${dev.name} · BioSync v${dev.app_version}` : dev.name;
+
+  const watchAgo =
+    s.hours_since_watch !== null
+      ? `${fmtClockFromIso(s.watch_received_at)} (hace ${s.hours_since_watch.toFixed(1)} h)`
+      : "Sin envíos";
+  const ivAgo =
+    s.hours_since_intervals !== null
+      ? `${fmtClockFromIso(s.intervals_fetched_at)} (hace ${s.hours_since_intervals.toFixed(1)} h)`
+      : "Sin datos";
+
+  meta.replaceChildren(
+    el("span", { class: "sync-meta-item" }, [el("strong", { text: "BioSync reloj:" }), watchAgo]),
+    el("span", { class: "sync-meta-item" }, [el("strong", { text: "Intervals.icu:" }), ivAgo]),
+    el("span", { class: "sync-meta-item" }, [
+      el("strong", { text: "Cobertura:" }),
+      `${s.wellness_days_count} d wellness · ${s.watch_snapshots_count} snapshots · ${s.activities_count} entrenos (${s.streams_count} series)`,
+    ])
+  );
+
+  if (!s.alerts.length) {
+    alertsBox.replaceChildren(
+      el("div", { class: "alert-box ok" }, [
+        el("span", { class: "alert-tag", text: "OK" }),
+        el("span", { text: "Sincronización al día: BioSync dentro de 24 h y HRV de hoy disponible." }),
+      ])
+    );
+    return;
+  }
+
+  alertsBox.replaceChildren(
+    ...s.alerts.map((a) =>
+      el("div", { class: `alert-box ${a.level === "warn" ? "warn" : "info"}` }, [
+        el("span", { class: "alert-tag", text: a.level === "warn" ? "Aviso" : "Nota" }),
+        el("span", { text: a.text }),
+      ])
+    )
+  );
+}
+
+function makeKpiCard(label, badgeText, badgeClass, value, detail) {
+  return el("article", { class: "card kpi-card" }, [
+    el("div", { class: "kpi-label" }, [
+      el("span", { text: label }),
+      badgeText ? el("span", { class: `badge ${badgeClass}`, text: badgeText }) : null,
+    ]),
+    el("div", { class: "kpi-value", text: value }),
+    el("div", { class: "kpi-detail", text: detail }),
+  ]);
+}
+
+function renderKpis(data) {
+  const grid = document.getElementById("kpi-grid");
+  const series = data.daily_series || [];
+  const r7 = data.rolling_7d || {};
+  const dev = data.device || {};
+  const row = getSelectedDayRow();
+  if (!row) return;
+
+  const idx = series.findIndex((d) => d.date === row.date);
+  const prevWithRhr = [...series.slice(0, idx)].reverse().find((d) => d.rhr !== null);
+
+  document.getElementById("kpi-date-label").textContent =
+    `Día seleccionado: ${row.date}${row.date === data.today ? " (hoy)" : ""} · Corte: ${fmtClockFromIso(data.generated_at)}`;
+
+  const sleepBadge = row.sleep_score ? `Pts ${row.sleep_score}*` : row.sleep_net_min ? "Medido" : "Sin dato";
+  const sleepBadgeCls = !row.sleep_net_min
+    ? "badge-warn"
+    : row.sleep_net_min >= 420
+    ? "badge-ok"
+    : row.sleep_net_min >= 360
+    ? "badge-warn"
+    : "badge-alert";
+  const sleepDet = row.sleep_net_min
+    ? `${row.sleep_start ? `${row.sleep_start}–${row.sleep_end} · ` : ""}Media 7d: ${fmtMin(r7.sleep_avg_min)}`
+    : "Sin registro nocturno en este día";
+
+  const rhrDelta = row.rhr !== null && prevWithRhr ? row.rhr - prevWithRhr.rhr : null;
+  const rhrBadge = rhrDelta !== null ? `${rhrDelta > 0 ? "+" : ""}${rhrDelta} bpm` : row.rhr ? "Medido" : "Sin dato";
+  const rhrBadgeCls =
+    rhrDelta === null ? "badge-info" : rhrDelta <= 0 ? "badge-ok" : rhrDelta >= 4 ? "badge-warn" : "badge-info";
+  const rhrDet = row.rhr
+    ? `Fuente: ${row.rhr_source === "watch" ? "reloj" : "Intervals"} · Media 7d: ${r7.rhr_avg ?? "—"} bpm`
+    : "Sin dato de FC reposo";
+
+  const hrvPendingToday = row.date === data.today && data.sync_status?.today_hrv_pending;
+  const hrvBadge = hrvPendingToday ? "Hoy pendiente" : row.ln_hrv ? `ln ${row.ln_hrv}` : "Sin dato";
+  const hrvBadgeCls = hrvPendingToday ? "badge-warn" : row.hrv_rmssd ? "badge-ok" : "badge-info";
+  const hrvDet = row.hrv_rmssd
+    ? `Media 7d (${r7.hrv_nights}n): ${r7.hrv_avg ?? "—"} ms`
+    : hrvPendingToday
+    ? "Pendiente de subir desde Zepp a Intervals.icu"
+    : "Sin HRV nocturno este día";
+
+  const sp = row.spo2_sleep;
+  const spBadge = sp ? (sp.lt90 > 0 ? `${sp.lt90} <90%` : "0 <90%") : "Sin BioSync";
+  const spBadgeCls = !sp ? "badge-info" : sp.lt90 > 0 ? "badge-alert" : sp.min >= 94 ? "badge-ok" : "badge-warn";
+  const spVal = sp ? `${sp.min}–${sp.max} %` : "—";
+  const spDet = sp
+    ? `${sp.count} lecturas nocturnas · media ${sp.mean} %`
+    : "Disponible solo en noches con snapshot BioSync";
+
+  const isToday = row.date === data.today;
+  const loadBadge = isToday && dev.recovery_hours ? `Rec. ${dev.recovery_hours} h*` : row.pai_daily !== null ? `PAI +${row.pai_daily}*` : null;
+  const loadCls = row.training_load >= 40 || (isToday && dev.recovery_hours >= 48) ? "badge-warn" : "badge-ok";
+  const loadVal = `Carga ${row.training_load}`;
+  const loadDet = isToday
+    ? `PAI 7d: ${dev.pai_total ?? "—"}* · Carga reloj: ${dev.training_load_watch ?? "—"}* · VO₂Max: ${dev.vo2max || "—"}*`
+    : `Sesiones: ${row.activities_count} · CTL ${row.ctl ?? "—"}* · ATL ${row.atl ?? "—"}*`;
+
+  const stepsVal = row.steps !== null ? `${row.steps.toLocaleString("es-CO")} pasos` : "—";
+  const stepBadge = isToday && dev.battery !== null ? `Bat ${dev.battery} %` : row.stress_avg ? `Estrés ${row.stress_avg}*` : null;
+  const stepCls = isToday && dev.battery !== null && dev.battery <= 20 ? "badge-alert" : "badge-info";
+  const j = row.journal;
+  const stepDet = j
+    ? `Diario: ${j.morning_feel ? `Ánimo ${j.morning_feel}/10` : ""}${j.rpe ? ` · RPE ${j.rpe}/10` : ""}${j.preworkout ? ` · ${j.preworkout}` : ""}`
+    : row.stress_avg
+    ? `Estrés* ${row.stress_avg} (${row.stress_valid_hours ?? "?"} h válidas)`
+    : "Sin registro de diario en esta fecha";
+
+  grid.replaceChildren(
+    makeKpiCard("Sueño neto", sleepBadge, sleepBadgeCls, row.sleep_net_min ? fmtMin(row.sleep_net_min) : "—", sleepDet),
+    makeKpiCard("FC reposo (rHR)", rhrBadge, rhrBadgeCls, row.rhr ? `${row.rhr} bpm` : "—", rhrDet),
+    makeKpiCard("HRV (rMSSD)", hrvBadge, hrvBadgeCls, row.hrv_rmssd ? `${row.hrv_rmssd} ms` : "—", hrvDet),
+    makeKpiCard("SpO₂ nocturno", spBadge, spBadgeCls, spVal, spDet),
+    makeKpiCard("Carga del día", loadBadge, loadCls, loadVal, loadDet),
+    makeKpiCard("Actividad y contexto", stepBadge, stepCls, stepsVal, stepDet)
+  );
+}
+
+// -------------------- Laboratorio y Auditoría de Algoritmos --------------------
+
+function emptyChart(container, msg) {
+  container.replaceChildren(el("div", { class: "chart-empty", text: msg }));
+}
+
+function renderAlgorithmLab(data) {
+  const audit = data.algorithm_audit;
+  if (!audit || !Array.isArray(audit.algorithms) || !audit.algorithms.length) return;
+
+  const tabsBox = document.getElementById("algo-tabs");
+  if (!audit.algorithms.some((a) => a.id === state.selectedAlgoId)) {
+    state.selectedAlgoId = audit.algorithms[0].id;
+  }
+
+  tabsBox.replaceChildren(
+    ...audit.algorithms.map((algo, idx) => {
+      const selected = algo.id === state.selectedAlgoId;
+      return el("button", {
+        type: "button",
+        role: "tab",
+        class: "algo-tab",
+        "aria-selected": selected ? "true" : "false",
+        tabindex: selected ? "0" : "-1",
+        text: algo.title,
+        onclick: () => {
+          state.selectedAlgoId = algo.id;
+          renderAlgorithmLab(state.overview);
+        },
+        onkeydown: (ev) => {
+          const total = audit.algorithms.length;
+          let nextIdx = null;
+          if (ev.key === "ArrowRight") nextIdx = (idx + 1) % total;
+          else if (ev.key === "ArrowLeft") nextIdx = (idx - 1 + total) % total;
+          else if (ev.key === "Home") nextIdx = 0;
+          else if (ev.key === "End") nextIdx = total - 1;
+          if (nextIdx !== null) {
+            ev.preventDefault();
+            state.selectedAlgoId = audit.algorithms[nextIdx].id;
+            renderAlgorithmLab(state.overview);
+            tabsBox.querySelectorAll('[role="tab"]')[nextIdx]?.focus();
+          }
+        },
+      });
+    })
+  );
+
+  const algo = audit.algorithms.find((a) => a.id === state.selectedAlgoId) || audit.algorithms[0];
+  document.getElementById("algo-title").textContent = algo.title;
+  document.getElementById("algo-paper").textContent = `Fuente primaria: ${algo.paper}`;
+  document.getElementById("algo-formula").textContent = algo.formula;
+
+  const vBadge = document.getElementById("algo-verdict-badge");
+  vBadge.textContent = algo.verdict_vs_watch;
+  vBadge.className = `badge ${algo.verdict_level === "ok" ? "badge-ok" : algo.verdict_level === "warn" ? "badge-warn" : "badge-info"}`;
+
+  const calibBar = document.getElementById("algo-calibration-bar");
+  calibBar.hidden = algo.id !== "load";
+
+  document.getElementById("algo-watch-name").textContent = algo.watch_side.name;
+  document.getElementById("algo-watch-val").textContent = algo.watch_side.value;
+  document.getElementById("algo-watch-problem").textContent = algo.watch_side.problem;
+
+  document.getElementById("algo-open-name").textContent = algo.open_side.name;
+
+  // Retroalimentación dinámica cuando el usuario cambia la calibración Banister
+  if (algo.id === "load" && algo.calibration) {
+    const c = algo.calibration;
+    const realTotal = state.banisterCoef === "f" ? c.total_real_f : c.total_real_m;
+    const coefLbl = state.banisterCoef === "f" ? "k=1,67 / Y=0,86" : "k=1,92 / Y=0,64";
+    const diffPct = realTotal > 0 ? (((c.total_watch_cfg - realTotal) / realTotal) * 100).toFixed(1) : "0";
+    document.getElementById("algo-open-val").textContent =
+      `TRIMPexp total: ${realTotal} (${coefLbl}) vs ${c.total_watch_cfg} sin calibrar`;
+    document.getElementById("algo-open-feedback").textContent =
+      `Retroalimentación calibrada: con tu rHR real (${c.rhr_real_mean} bpm) y HRmax observado (${c.hrmax_obs} bpm), las zonas por defecto del Bip 6 (${c.watch_rhr_cfg}/${c.watch_hrmax_cfg} bpm) generan un sesgo de ${diffPct} % en el total de tus ${algo.activities.length} sesiones. ${
+        state.compareWatchCfg ? "Las barras ámbar muestran ese sesgo sesión por sesión." : "Mostrando solo TRIMPexp calibrado vs Intervals."
+      }`;
+  } else {
+    document.getElementById("algo-open-val").textContent = algo.open_side.value;
+    document.getElementById("algo-open-feedback").textContent = algo.open_side.feedback;
+  }
+
+  document.getElementById("algo-audit-list").replaceChildren(
+    ...(algo.audit_checks || []).map((line) => el("li", { text: line }))
+  );
+
+  renderAlgorithmComparisonChart(algo, data);
+}
+
+function renderAlgorithmComparisonChart(algo, data) {
+  const box = document.getElementById("chart-algo-compare");
+
+  // 1) Banister TRIMPexp calibrado vs Reloj (65/199) vs Intervals
+  if (algo.id === "load") {
+    const acts = [...(algo.activities || [])].slice(0, 8).reverse();
+    if (!acts.length) {
+      emptyChart(box, "Sin actividades con series ~1 Hz para comparar.");
+      return;
+    }
+    const W = 780;
+    const H = 220;
+    const m = { t: 22, r: 20, b: 36, l: 46 };
+    const iw = W - m.l - m.r;
+    const ih = H - m.t - m.b;
+    const getReal = (a) => (state.banisterCoef === "f" ? a.banister_real_f : a.banister_real_m);
+    const maxV = Math.max(
+      20,
+      ...acts.map((a) => Math.max(getReal(a), a.banister_watch_cfg || 0, a.intervals_trimp || 0))
+    );
+    const yAt = (v) => m.t + ih - (v / maxV) * ih;
+
+    const svg = svgEl("svg", {
+      viewBox: `0 0 ${W} ${H}`,
+      class: "chart-svg",
+      role: "img",
+      "aria-label": "Comparativa de TRIMP calibrado vs zonas por defecto del reloj",
+    });
+
+    for (let k = 0; k <= 4; k++) {
+      const y = m.t + (k / 4) * ih;
+      svg.append(
+        svgEl("line", { x1: m.l, y1: y, x2: W - m.r, y2: y, class: "chart-grid-line" }),
+        svgEl("text", { x: m.l - 6, y: y + 4, "text-anchor": "end", class: "chart-axis-text" }, [
+          document.createTextNode(`${Math.round(maxV - (k / 4) * maxV)}`),
+        ])
+      );
+    }
+
+    const slot = iw / acts.length;
+    const bw = Math.min(20, Math.max(8, slot * 0.24));
+
+    acts.forEach((a, i) => {
+      const cx = m.l + slot * i + slot / 2;
+      const realV = getReal(a);
+      const watchV = a.banister_watch_cfg || 0;
+      const ivV = a.intervals_trimp || 0;
+
+      svg.append(
+        svgEl("text", { x: cx, y: H - 10, "text-anchor": "middle", class: "chart-axis-text" }, [
+          document.createTextNode(`${fmtShortDate(a.date)} ${a.type.slice(0, 4)}`),
+        ])
+      );
+
+      const bars = [{ val: realV, fill: "var(--emerald)", label: "Banister calibrado" }];
+      if (state.compareWatchCfg) {
+        bars.push({ val: watchV, fill: "var(--amber)", label: "Bip 6 sin calibrar (65/199)" });
+      }
+      bars.push({ val: ivV, fill: "var(--cyan)", label: "Intervals TRIMP" });
+
+      const groupW = bars.length * (bw + 3);
+      bars.forEach((b, bi) => {
+        const y = yAt(b.val);
+        const rect = svgEl("rect", {
+          x: cx - groupW / 2 + bi * (bw + 3),
+          y,
+          width: bw,
+          height: Math.max(2, m.t + ih - y),
+          rx: 3,
+          fill: b.fill,
+          class: "svg-bar-anim",
+          delayMs: i * 45 + bi * 25,
+        });
+        bindHoverTooltip(
+          rect,
+          () =>
+            `${a.date} · ${a.name}\n${b.label}: ${b.val}\nCalibrado: ${realV} · Sin calibrar: ${watchV} (${a.watch_bias_pct ?? "—"}%)\nIntervals TRIMP: ${ivV}${
+              a.pahr ? `\nDesacople Pa:Hr: +${a.pahr.pahr_pct} %` : ""
+            }${a.ppg_strength_caveat ? "\n⚠ Pesas: posible subestimación PPG muñeca" : ""}`
+        );
+        svg.append(rect);
+      });
+    });
+
+    box.replaceChildren(svg);
+    return;
+  }
+
+  // 2) Plews / Buchheit ln(rMSSD) + banda SWC sombreada
+  if (algo.id === "autonomic") {
+    const tl = algo.stats?.timeline || [];
+    if (tl.length < 2) {
+      emptyChart(box, "Se necesitan al menos 2 noches con HRV para graficar la banda SWC.");
+      return;
+    }
+    const W = 780;
+    const H = 215;
+    const m = { t: 20, r: 24, b: 30, l: 48 };
+    const iw = W - m.l - m.r;
+    const ih = H - m.t - m.b;
+
+    const vals = tl.map((r) => r.hrv_ms);
+    const yMin = Math.max(30, Math.floor(Math.min(...vals, algo.stats.swc_lo_ms || 50) - 10));
+    const yMax = Math.ceil(Math.max(...vals, algo.stats.swc_hi_ms || 100) + 10);
+    const xAt = (i) => m.l + (i / (tl.length - 1)) * iw;
+    const yAt = (v) => m.t + ih - ((v - yMin) / Math.max(1, yMax - yMin)) * ih;
+
+    const svg = svgEl("svg", {
+      viewBox: `0 0 ${W} ${H}`,
+      class: "chart-svg",
+      role: "img",
+      "aria-label": "HRV rMSSD frente a banda SWC de Plews y Buchheit",
+    });
+
+    // Banda SWC sombreada
+    if (algo.stats.swc_lo_ms && algo.stats.swc_hi_ms) {
+      const yTop = yAt(algo.stats.swc_hi_ms);
+      const yBot = yAt(algo.stats.swc_lo_ms);
+      svg.append(
+        svgEl("rect", {
+          x: m.l,
+          y: yTop,
+          width: iw,
+          height: Math.max(4, yBot - yTop),
+          fill: "var(--cyan)",
+          opacity: "0.14",
+        }),
+        svgEl("text", { x: W - m.r - 4, y: yTop + 12, "text-anchor": "end", class: "chart-axis-text" }, [
+          document.createTextNode(`Banda SWC provisional (${algo.stats.swc_lo_ms}–${algo.stats.swc_hi_ms} ms)`),
+        ])
+      );
+    }
+
+    for (let k = 0; k <= 4; k++) {
+      const y = m.t + (k / 4) * ih;
+      svg.append(
+        svgEl("line", { x1: m.l, y1: y, x2: W - m.r, y2: y, class: "chart-grid-line" }),
+        svgEl("text", { x: m.l - 6, y: y + 4, "text-anchor": "end", class: "chart-axis-text" }, [
+          document.createTextNode(`${Math.round(yMax - (k / 4) * (yMax - yMin))} ms`),
+        ])
+      );
+    }
+
+    const coords = tl.map((r, i) => ({ x: xAt(i), y: yAt(r.hrv_ms) }));
+    const path = svgEl("path", {
+      d: smoothPath(coords),
+      fill: "none",
+      stroke: "var(--cyan)",
+      "stroke-width": "2.6",
+    });
+    svg.append(path);
+    animateSvgPath(path, 650);
+
+    tl.forEach((r, i) => {
+      const col = r.zone === "below_swc" ? "var(--coral)" : r.zone === "above_swc" ? "var(--emerald)" : "var(--cyan)";
+      const c = svgEl("circle", { cx: xAt(i), cy: yAt(r.hrv_ms), r: 5.5, fill: col, class: "svg-dot-anim" });
+      bindHoverTooltip(
+        c,
+        () =>
+          `${r.date}\nHRV rMSSD: ${r.hrv_ms} ms (ln ${r.ln_rmssd})\nZona SWC: ${
+            r.zone === "below_swc" ? "Bajo SWC (fatiga/estrés)" : r.zone === "above_swc" ? "Sobre SWC (alto tono vagal)" : "Dentro de banda normal"
+          }\nrHR: ${r.rhr ?? "—"} bpm · ln/RR_s: ${r.ln_over_rr ?? "—"}`
+      );
+      svg.append(
+        c,
+        svgEl("text", { x: xAt(i), y: H - 8, "text-anchor": "middle", class: "chart-axis-text" }, [
+          document.createTextNode(fmtShortDate(r.date)),
+        ])
+      );
+    });
+
+    box.replaceChildren(svg);
+    return;
+  }
+
+  // 3) Regularidad de sueño vs banda ±SD
+  if (algo.id === "sleep_regularity") {
+    const rows = (data.daily_series || []).filter((d) => d.sleep_net_min);
+    if (!rows.length) {
+      emptyChart(box, "Sin noches medidas.");
+      return;
+    }
+    const W = 780;
+    const H = 215;
+    const m = { t: 20, r: 20, b: 30, l: 44 };
+    const iw = W - m.l - m.r;
+    const ih = H - m.t - m.b;
+    const maxM = Math.max(600, ...rows.map((d) => d.sleep_net_min)) + 40;
+    const yAt = (mins) => m.t + ih - (mins / maxM) * ih;
+
+    const svg = svgEl("svg", {
+      viewBox: `0 0 ${W} ${H}`,
+      class: "chart-svg",
+      role: "img",
+      "aria-label": "Regularidad de duración del sueño frente al rango 7 a 9 horas",
+    });
+
+    // Zona recomendada 7-9h
+    svg.append(
+      svgEl("rect", {
+        x: m.l,
+        y: yAt(540),
+        width: iw,
+        height: yAt(420) - yAt(540),
+        fill: "var(--emerald)",
+        opacity: "0.14",
+      })
+    );
+
+    for (let h = 2; h <= Math.ceil(maxM / 60); h += 2) {
+      const y = yAt(h * 60);
+      svg.append(
+        svgEl("line", { x1: m.l, y1: y, x2: W - m.r, y2: y, class: "chart-grid-line" }),
+        svgEl("text", { x: m.l - 6, y: y + 4, "text-anchor": "end", class: "chart-axis-text" }, [
+          document.createTextNode(`${h}h`),
+        ])
+      );
+    }
+
+    const slot = iw / rows.length;
+    const bw = Math.min(38, slot * 0.56);
+    rows.forEach((d, i) => {
+      const cx = m.l + slot * i + slot / 2;
+      const y = yAt(d.sleep_net_min);
+      const col = d.sleep_net_min < 420 ? "var(--coral)" : d.sleep_net_min > 540 ? "var(--amber)" : "var(--emerald)";
+      const r = svgEl("rect", {
+        x: cx - bw / 2,
+        y,
+        width: bw,
+        height: m.t + ih - y,
+        rx: 4,
+        fill: col,
+        class: "svg-bar-anim",
+        delayMs: i * 45,
+      });
+      bindHoverTooltip(
+        r,
+        () =>
+          `${d.date}\nSueño neto: ${fmtMin(d.sleep_net_min)} · Puntaje Zepp*: ${d.sleep_score ?? "—"}${
+            d.sleep_start ? `\nHorario: ${d.sleep_start}–${d.sleep_end}` : ""
+          }`
+      );
+      svg.append(
+        r,
+        svgEl("text", { x: cx, y: H - 8, "text-anchor": "middle", class: "chart-axis-text" }, [
+          document.createTextNode(fmtShortDate(d.date)),
+        ])
+      );
+    });
+
+    box.replaceChildren(svg);
+    return;
+  }
+
+  // 4) Auditoría de calidad de señal (horas válidas de estrés MNAR + alineación HR)
+  const rows = (data.daily_series || []).slice(-10);
+  const W = 780;
+  const H = 210;
+  const m = { t: 20, r: 20, b: 30, l: 44 };
+  const iw = W - m.l - m.r;
+  const ih = H - m.t - m.b;
+  const yAt = (h) => m.t + ih - (h / 24) * ih;
+  const svg = svgEl("svg", {
+    viewBox: `0 0 ${W} ${H}`,
+    class: "chart-svg",
+    role: "img",
+    "aria-label": "Horas válidas de medición diaria y detección de días parciales",
+  });
+
+  for (const hrTick of [24, 16, 8, 0]) {
+    const y = yAt(hrTick);
+    svg.append(
+      svgEl("line", {
+        x1: m.l,
+        y1: y,
+        x2: W - m.r,
+        y2: y,
+        class: hrTick === 16 ? "chart-ref-line" : "chart-grid-line",
+        stroke: hrTick === 16 ? "var(--amber)" : null,
+      }),
+      svgEl("text", { x: m.l - 6, y: y + 4, "text-anchor": "end", class: "chart-axis-text" }, [
+        document.createTextNode(`${hrTick}h`),
+      ])
+    );
+  }
+
+  const slot = iw / Math.max(1, rows.length);
+  const bw = Math.min(34, slot * 0.56);
+  rows.forEach((d, i) => {
+    const cx = m.l + slot * i + slot / 2;
+    const vh = d.stress_valid_hours || 0;
+    const y = yAt(vh);
+    const col = vh < 16 ? "var(--amber)" : "var(--teal)";
+    const r = svgEl("rect", {
+      x: cx - bw / 2,
+      y,
+      width: bw,
+      height: Math.max(2, m.t + ih - y),
+      rx: 4,
+      fill: col,
+      class: "svg-bar-anim",
+      delayMs: i * 40,
+    });
+    bindHoverTooltip(
+      r,
+      () =>
+        `${d.date}\nHoras válidas de estrés: ${vh}/24 h${vh < 16 ? " (día parcial — sesgo MNAR)" : " (completo)"}\nEstrés*: ${d.stress_avg ?? "—"}\nHR 1:1 BioSync: ${
+          d.hr_aligned === true ? "Alineado 1:1" : d.hr_aligned === false ? `Desfasado (−${d.hr_missing_min}m)` : "Sin BioSync"
+        }`
+    );
+    svg.append(
+      r,
+      svgEl("text", { x: cx, y: H - 8, "text-anchor": "middle", class: "chart-axis-text" }, [
+        document.createTextNode(fmtShortDate(d.date)),
+      ])
+    );
+  });
+
+  box.replaceChildren(svg);
+}
+
+// -------------------- Veredicto Ejecutivo y Cruce T-1 -> Hoy --------------------
+
+function renderExecutiveVerdict(data) {
+  const v = data.executive_verdict;
+  const gaugeBox = document.getElementById("verdict-gauge");
+  const stBadge = document.getElementById("verdict-status-badge");
+  const stLabel = document.getElementById("verdict-status-label");
+  const cardsBox = document.getElementById("verdict-cards");
+  const noteEl = document.getElementById("verdict-formula-note");
+  if (!v || !gaugeBox) return;
+
+  const score = Math.max(0, Math.min(100, Number(v.readiness_score) || 0));
+  const strokeColor =
+    v.status_level === "ok"
+      ? "var(--emerald)"
+      : v.status_level === "warn"
+      ? "var(--amber)"
+      : "var(--coral)";
+  const r = 64;
+  const circ = 2 * Math.PI * r;
+  const targetOffset = circ * (1 - score / 100);
+
+  const arc = svgEl("circle", {
+    cx: 80,
+    cy: 80,
+    r,
+    class: "gauge-arc",
+    stroke: strokeColor,
+  });
+  arc.style.strokeDasharray = `${circ.toFixed(1)}`;
+  arc.style.strokeDashoffset = isMotionPaused() ? `${targetOffset.toFixed(1)}` : `${circ.toFixed(1)}`;
+
+  const svg = svgEl(
+    "svg",
+    {
+      viewBox: "0 0 160 160",
+      class: "gauge-svg",
+      role: "img",
+      "aria-label": `Índice compuesto local: ${score} sobre 100`,
+    },
+    [
+      svgEl("circle", { cx: 80, cy: 80, r, class: "gauge-track" }),
+      arc,
+      svgEl("text", { x: 80, y: 84, "text-anchor": "middle", class: "gauge-score-text" }, [
+        document.createTextNode(`${score}`),
+      ]),
+      svgEl("text", { x: 80, y: 105, "text-anchor": "middle", class: "gauge-sub-text" }, [
+        document.createTextNode("ÍNDICE LOCAL / 100"),
+      ]),
+    ]
+  );
+  gaugeBox.replaceChildren(svg);
+  if (!isMotionPaused()) {
+    requestAnimationFrame(() => {
+      arc.style.strokeDashoffset = `${targetOffset.toFixed(1)}`;
+    });
+  }
+
+  const sb = statusBadgeInfo(v.status_level);
+  stBadge.textContent = v.date ? `${sb.label} · ${fmtShortDate(v.date)}` : sb.label;
+  stBadge.className = `badge ${sb.cls}`;
+  stLabel.textContent = v.status_label || "";
+  noteEl.textContent = v.formula_note || "";
+
+  cardsBox.replaceChildren(
+    ...(v.cards || []).map((c) =>
+      el("div", { class: `verdict-mini-card ${c.level || "info"}` }, [
+        el("div", { class: "verdict-mini-head" }, [
+          el("span", { class: "verdict-mini-title", text: c.title }),
+          el("span", { class: "verdict-mini-metric", text: c.metric || "" }),
+        ]),
+        el("p", { class: "verdict-mini-text", text: c.text || "" }),
+      ])
+    )
+  );
+}
+
+function renderCrossAnalysis(data) {
+  const cross = data.cross_analysis;
+  const groupsBox = document.getElementById("cross-groups-grid");
+  const tbody = document.getElementById("cross-tbody");
+  if (!cross || !groupsBox || !tbody) return;
+
+  const groups = cross.groups_comparison || [];
+  groupsBox.replaceChildren(
+    ...groups.map((g) => {
+      const cls = g.category === "run" ? "cat-run" : g.category === "other" ? "cat-other" : "cat-rest";
+      const badgeCls = g.category === "run" ? "badge-alert" : g.category === "other" ? "badge-warn" : "badge-ok";
+      const rhrDeltaStr =
+        g.rhr_delta_avg !== null && g.rhr_delta_avg !== undefined
+          ? `${g.rhr_delta_avg > 0 ? "+" : ""}${g.rhr_delta_avg} bpm`
+          : "—";
+      const spo2Str =
+        g.spo2_min_avg !== null && g.spo2_min_avg !== undefined
+          ? `${g.spo2_min_avg} % (${g.spo2_lt90_total} <90)`
+          : "—";
+
+      return el("article", { class: `card cross-group-card ${cls}` }, [
+        el("header", { class: "card-header" }, [
+          el("div", {}, [
+            el("h3", { text: g.label }),
+            el("p", {
+              class: "card-sub",
+              text: g.dates?.length ? `Días (n=${g.n}): ${g.dates.map(fmtShortDate).join(", ")}` : "Sin muestras en ventana",
+            }),
+          ]),
+          el("span", { class: `badge ${badgeCls}`, text: `n = ${g.n}` }),
+        ]),
+        el("div", { class: "cross-group-metrics" }, [
+          el("div", { class: "cg-stat" }, [
+            el("span", { text: "Sueño neto" }),
+            el("strong", { text: g.sleep_avg_min ? fmtMin(g.sleep_avg_min) : "—" }),
+          ]),
+          el("div", { class: "cg-stat" }, [
+            el("span", { text: "rHR (Δ medio)" }),
+            el("strong", { text: g.rhr_avg !== null ? `${g.rhr_avg} (${rhrDeltaStr})` : "—" }),
+          ]),
+          el("div", { class: "cg-stat" }, [
+            el("span", { text: "HRV media" }),
+            el("strong", { text: g.hrv_avg !== null ? `${g.hrv_avg} ms` : "—" }),
+          ]),
+          el("div", { class: "cg-stat" }, [
+            el("span", { text: "Pulso noche" }),
+            el("strong", { text: g.sleep_hr_avg !== null ? `${g.sleep_hr_avg} bpm` : "—" }),
+          ]),
+          el("div", { class: "cg-stat" }, [
+            el("span", { text: "SpO₂ mín" }),
+            el("strong", { text: spo2Str }),
+          ]),
+          el("div", { class: "cg-stat" }, [
+            el("span", { text: "Respiración" }),
+            el("strong", { text: "Sin dato (null)" }),
+          ]),
+        ]),
+      ]);
+    })
+  );
+
+  const matrix = cross.t_minus_1_matrix || [];
+  if (!matrix.length) {
+    tbody.replaceChildren(
+      el("tr", {}, [el("td", { colspan: 9, text: "Aún no hay noches con datos suficientes para cruzar contra el día anterior." })])
+    );
+    return;
+  }
+
+  tbody.replaceChildren(
+    ...matrix.map((row) => {
+      const selected = row.date === state.selectedDay;
+      const catCls = row.prev_category === "run" ? "cat-run" : row.prev_category === "other" ? "cat-other" : "cat-rest";
+      const actNames = (row.prev_activities || []).map((a) => a.label_es);
+      const uniqueTypes = [...new Set(actNames)];
+      const prevSummary = row.prev_activities?.length
+        ? `${uniqueTypes.join(" + ")}${row.prev_distance_m >= 50 ? ` · ${(row.prev_distance_m / 1000).toFixed(2)} km` : ""} (TRIMP ${row.prev_banister_m})`
+        : "Descanso";
+
+      const rhrTxt =
+        row.rhr !== null
+          ? `${row.rhr} bpm${row.rhr_delta !== null ? ` (${row.rhr_delta > 0 ? "+" : ""}${row.rhr_delta})` : ""}`
+          : "—";
+      const spTxt =
+        row.spo2_min !== null
+          ? `${row.spo2_min}%${row.spo2_lt90 > 0 ? ` (${row.spo2_lt90}<90)` : " ok"}`
+          : "—";
+
+      const dateBtn = el("button", {
+        type: "button",
+        class: "row-btn",
+        text: row.date,
+        title: "Seleccionar esta noche y abrir detalles",
+        onclick: () => setSelectedDay(row.date),
+      });
+
+      return el("tr", { class: selected ? "is-selected" : null }, [
+        el("th", { scope: "row" }, [dateBtn]),
+        el("td", {}, [
+          el("span", { class: `cat-pill ${catCls}`, text: row.prev_category_label }),
+          document.createTextNode(` ${prevSummary}`),
+        ]),
+        el("td", { text: row.sleep_net_min ? fmtMin(row.sleep_net_min) : "—" }),
+        el("td", { text: rhrTxt }),
+        el("td", { text: row.sleep_hr_mean !== null ? `${row.sleep_hr_mean} bpm` : "—" }),
+        el("td", { text: row.hrv_rmssd !== null ? `${row.hrv_rmssd} ms` : "—" }),
+        el("td", { text: spTxt }),
+        el("td", { text: "— (null)" }),
+        el("td", { class: "cell-takeaway", text: row.takeaway || "—" }),
+      ]);
+    })
+  );
+}
+
+function renderWorkoutsCross(data) {
+  const cross = data.cross_analysis || {};
+  const rf = cross.running_focus;
+  const rfBody = document.getElementById("run-focus-body");
+  const rfBadge = document.getElementById("run-focus-badge");
+  const rfSub = document.getElementById("run-focus-sub");
+  const typesGrid = document.getElementById("workout-types-grid");
+  if (!rfBody || !typesGrid) return;
+
+  if (!rf) {
+    rfBadge.textContent = "Sin trote";
+    rfBadge.className = "badge badge-info";
+    rfBody.replaceChildren(
+      el("div", { class: "chart-empty", text: "Aún no hay sesiones de tipo Run o VirtualRun en la ventana cargada." })
+    );
+  } else {
+    const pahrBad = rf.pahr_pct !== null && rf.pahr_pct >= 5.0;
+    const rhrBad = rf.next_night && rf.next_night.rhr_delta !== null && rf.next_night.rhr_delta >= 3;
+    rfBadge.textContent = pahrBad || rhrBad ? "Alta exigencia / fatiga aguda" : "Respuesta controlada";
+    rfBadge.className = `badge ${pahrBad || rhrBad ? "badge-warn" : "badge-ok"}`;
+    rfSub.textContent = `${rf.date} ${rf.time_hhmm || ""} · ${rf.name} (${rf.label_es})`;
+
+    const nn = rf.next_night;
+    const inspectBtn = el("button", {
+      type: "button",
+      class: "btn btn-ghost btn-sm",
+      text: "Abrir curva ~1 Hz de este trote",
+      onclick: () => selectActivity(rf.activity_id),
+    });
+    const nightBtn = nn
+      ? el("button", {
+          type: "button",
+          class: "btn btn-ghost btn-sm",
+          text: `Ver noche ${fmtShortDate(nn.date)} en Sueño y Noche`,
+          onclick: () => {
+            setSelectedDay(nn.date);
+            activateMainTab("main-panel-sleep", false);
+          },
+        })
+      : null;
+
+    rfBody.replaceChildren(
+      el("div", { class: "run-focus-split" }, [
+        el("div", { class: "run-focus-pane" }, [
+          el("span", { class: "run-focus-kicker", text: "Sesión de trote medida" }),
+          el("div", { class: "run-focus-metrics" }, [
+            el("span", { text: `Distancia: ${rf.distance_km} km` }),
+            el("span", { text: `Duración: ${fmtSec(rf.duration_s)}` }),
+            el("span", { text: `Ritmo: ${fmtPace(rf.pace_s_km)}` }),
+            el("span", { text: `FC: ${rf.hr_avg ?? "—"} / ${rf.hr_max ?? "—"} bpm` }),
+            el("span", {
+              text: `TRIMP cal.: ${rf.banister_real_m ?? "—"} vs reloj ${rf.banister_watch_cfg ?? "—"} (${rf.watch_bias_pct ?? "—"} %)`,
+            }),
+            el("span", {
+              text: `Desacople Pa:Hr: ${rf.pahr_pct !== null ? `${rf.pahr_pct >= 0 ? "+" : ""}${rf.pahr_pct} %` : "—"}`,
+            }),
+          ]),
+          inspectBtn,
+        ]),
+        el("div", { class: "run-focus-pane" }, [
+          el("span", { class: "run-focus-kicker", text: nn ? `Huella en la noche siguiente (${nn.date})` : "Noche siguiente" }),
+          nn
+            ? el("div", { class: "run-focus-metrics" }, [
+                el("span", { text: `Sueño neto: ${fmtMin(nn.sleep_net_min)}` }),
+                el("span", {
+                  text: `Fases: Prof. ${nn.deep_pct ?? "—"} % · REM ${nn.rem_pct ?? "—"} %`,
+                }),
+                el("span", {
+                  text: `rHR: ${nn.rhr ?? "—"} bpm (${nn.rhr_delta > 0 ? "+" : ""}${nn.rhr_delta ?? 0})`,
+                }),
+                el("span", {
+                  text: `Pulso nocturno: ${nn.sleep_hr_mean ?? "—"} bpm`,
+                }),
+                el("span", {
+                  text: `SpO₂: mín ${nn.spo2_min ?? "—"} % (${nn.spo2_lt90 ?? 0} <90 %)`,
+                }),
+                el("span", { text: "Respiración: sin dato exportado (null)" }),
+              ])
+            : el("p", { class: "muted", text: "Aún no hay noche posterior registrada tras este trote." }),
+          nightBtn,
+        ]),
+      ])
+    );
+  }
+
+  const byType = cross.by_workout_type || [];
+  typesGrid.replaceChildren(
+    ...byType.map((wt) => {
+      const nn = wt.next_night || {};
+      const badgeText = wt.is_running
+        ? wt.pahr_avg !== null
+          ? `Pa:Hr ${wt.pahr_avg >= 0 ? "+" : ""}${wt.pahr_avg} %`
+          : "Trote"
+        : wt.ppg_caveat
+        ? "Límite PPG muñeca"
+        : `${wt.sessions} ses.`;
+      const badgeCls = wt.is_running ? "badge-alert" : wt.ppg_caveat ? "badge-warn" : "badge-info";
+
+      const nnLine =
+        nn.n_nights > 0
+          ? `Noche siguiente (n=${nn.n_nights}): sueño ${nn.sleep_avg_min ? fmtMin(nn.sleep_avg_min) : "—"} · rHR ${
+              nn.rhr_avg ?? "—"
+            } (${nn.rhr_delta_avg !== null && nn.rhr_delta_avg !== undefined ? `${nn.rhr_delta_avg > 0 ? "+" : ""}${nn.rhr_delta_avg}` : "—"}) · SpO₂ mín ${
+              nn.spo2_min_avg ?? "—"
+            } %`
+          : "Sin noche posterior registrada en ventana.";
+
+      return el(
+        "button",
+        {
+          type: "button",
+          class: `card workout-type-card ${wt.is_running ? "is-running" : ""}`,
+          onclick: () => {
+            const match = (data.activities || []).find((a) => a.type === wt.type);
+            if (match) selectActivity(match.id);
+          },
+        },
+        [
+          el("div", { class: "card-header" }, [
+            el("div", {}, [
+              el("h3", { text: wt.label_es }),
+              el("p", {
+                class: "card-sub",
+                text: `${wt.sessions} sesión(es) · ${fmtSec(wt.total_duration_s)}${
+                  wt.total_distance_m >= 50 ? ` · ${(wt.total_distance_m / 1000).toFixed(2)} km` : ""
+                }`,
+              }),
+            ]),
+            el("span", { class: `badge ${badgeCls}`, text: badgeText }),
+          ]),
+          el("div", { class: "wt-metrics" }, [
+            el("div", { class: "cg-stat" }, [
+              el("span", { text: "FC med / pico" }),
+              el("strong", { text: `${wt.hr_avg_mean ?? "—"} / ${wt.hr_max_peak ?? "—"} bpm` }),
+            ]),
+            el("div", { class: "cg-stat" }, [
+              el("span", { text: "TRIMP cal. (sesgo)" }),
+              el("strong", {
+                text: `${wt.banister_real_m_total} (${wt.watch_bias_pct !== null ? `${wt.watch_bias_pct} %` : "—"})`,
+              }),
+            ]),
+          ]),
+          el("div", { class: "wt-next-night", text: nnLine }),
+          el("p", { class: "wt-takeaway", text: wt.takeaway }),
+        ]
+      );
+    })
+  );
+}
+
+// -------------------- Contraste Biométrico Integral --------------------
+
+function statusBadgeInfo(level) {
+  if (level === "good" || level === "ok") return { label: "Recuperación estable", cls: "badge-ok" };
+  if (level === "caution" || level === "warn") return { label: "Precaución / fatiga aguda", cls: "badge-warn" };
+  if (level === "alert") return { label: "Atención", cls: "badge-alert" };
+  return { label: "En observación", cls: "badge-info" };
+}
+
+function renderContrastSection(data) {
+  const local = data.local_synthesis;
+  const lBadge = document.getElementById("local-status-badge");
+  const lHead = document.getElementById("local-headline");
+  const lCards = document.getElementById("local-cards");
+
+  if (local) {
+    const sb = statusBadgeInfo(local.status_level);
+    lBadge.textContent = sb.label;
+    lBadge.className = `badge ${sb.cls}`;
+    lHead.textContent = local.headline || "";
+    lCards.replaceChildren(
+      ...(local.cards || []).map((c) =>
+        el("div", { class: `signal-item ${c.level || "info"}` }, [
+          el("span", { class: "signal-item-title", text: c.title }),
+          el("span", { class: "signal-item-text", text: c.text }),
+        ])
+      )
+    );
+  }
+
+  const audit = data.agent_audit;
+  const aMeta = document.getElementById("agent-meta");
+  const aSt = document.getElementById("agent-status-badge");
+  const aConf = document.getElementById("agent-conf-badge");
+  const aHead = document.getElementById("agent-headline");
+  const aSum = document.getElementById("agent-summary");
+  const aFindings = document.getElementById("agent-findings");
+  const aRecs = document.getElementById("agent-recs");
+  const aRisks = document.getElementById("agent-risks");
+
+  if (!audit) {
+    aMeta.textContent = "Aún no existe data/agent_audit.json";
+    aSt.textContent = "Sin auditar";
+    aHead.textContent = "Pulsa 'Exportar paquete' arriba para generar el resumen estructurado sin GPS.";
+    aSum.textContent = "";
+    return;
+  }
+
+  const sb = statusBadgeInfo(audit.status_level);
+  aSt.textContent = sb.label;
+  aSt.className = `badge ${sb.cls}`;
+  aConf.textContent = `Confianza: ${audit.confidence || "media"}`;
+  aConf.className = `badge ${audit.confidence === "baja" ? "badge-warn" : "badge-info"}`;
+  aMeta.textContent = `${audit.auditor || "Auditoría biométrica"} · ${fmtClockFromIso(audit.audited_at)} (${audit.data_range || ""})`;
+  aHead.textContent = audit.headline || "";
+  aSum.textContent = audit.summary || "";
+
+  aFindings.replaceChildren(
+    ...(audit.cross_signal_findings || []).map((f) =>
+      el("div", { class: `finding-card ${f.level || "info"}` }, [
+        el("strong", { text: f.title || "" }),
+        el("span", { class: "finding-ev", text: f.evidence || "" }),
+        el("span", { class: "finding-interp", text: f.interpretation || "" }),
+      ])
+    )
+  );
+  aRecs.replaceChildren(...(audit.recommendations_today || []).map((r) => el("li", { text: r })));
+  aRisks.replaceChildren(...(audit.risks_and_biases || []).map((r) => el("li", { text: r })));
+}
+
+// -------------------- Vista Nocturna Multimodal (Fases + Pulso + SpO2 + Respiración) --------------------
+
+function renderSleepDeepSection(data) {
+  const diag = data.sleep_diagnostics || {};
+  const byDay = diag.by_day || {};
+  const multiBox = document.getElementById("chart-night-multimodal");
+  const readoutEl = document.getElementById("multimodal-readout");
+  const hypnoPills = document.getElementById("hypno-pills");
+  const metersBox = document.getElementById("sleep-meters");
+  const interpEl = document.getElementById("sleep-agent-interp");
+  const caveatEl = document.getElementById("sleep-caveat");
+  const respEl = document.getElementById("respiration-honest-text");
+
+  caveatEl.textContent = diag.caveat || "";
+  const selDay = state.selectedDay;
+  const night = byDay[selDay];
+  const row = getSelectedDayRow();
+  const bioDays = Object.keys(byDay).sort();
+  const latestBioDay = bioDays[bioDays.length - 1];
+  const bioDaysHint = bioDays.length ? bioDays.map(fmtShortDate).join(", ") : "ninguna sincronizada aún";
+
+  if (respEl) {
+    respEl.textContent =
+      night?.respiration?.note ||
+      "Sin dato exportado (null en reloj/puente actual; no se inventa ni se interpola).";
+  }
+
+  if (!night) {
+    readoutEl.textContent = `${selDay} · Sin fases nocturnas de BioSync (noches detalladas: ${bioDaysHint})`;
+    hypnoPills.replaceChildren(
+      row?.sleep_net_min
+        ? el("span", { class: "badge badge-info", text: `Intervals: ${fmtMin(row.sleep_net_min)}` })
+        : el("span", { class: "badge badge-warn", text: "Sin sueño" })
+    );
+    emptyChart(
+      multiBox,
+      row?.sleep_net_min
+        ? `El ${selDay} solo cuenta con resumen de Intervals.icu (${fmtMin(row.sleep_net_min)}, puntaje ${row.sleep_score ?? "—"}*). Navega a una noche con BioSync (${bioDaysHint}) para ver la vista multimodal.`
+        : `No hubo registro nocturno de sueño el ${selDay}.`
+    );
+    interpEl.textContent = row?.sleep_net_min
+      ? `Noche ${selDay} (Intervals.icu): ${fmtMin(row.sleep_net_min)} netas, rHR ${row.rhr ?? "—"} bpm, HRV ${row.hrv_rmssd ?? "—"} ms.`
+      : `Sin sueño nocturno medido el ${selDay}.`;
+    metersBox.replaceChildren(
+      el("div", {
+        class: "chart-empty",
+        text: `Selecciona una noche con BioSync (${bioDaysHint}) para ver los 5 medidores de fases.`,
+      })
+    );
+    return;
+  }
+
+  const sp = night.spo2_sleep;
+  const shr = night.sleep_hr;
+  const defaultReadout = `${night.date} · ${night.start_hhmm || "?"}–${night.end_hhmm || "?"} · Desliza el puntero sobre la gráfica para cruzar fase, pulso y SpO₂ minuto a minuto`;
+  readoutEl.textContent = defaultReadout;
+
+  hypnoPills.replaceChildren(
+    el("span", { class: "badge badge-info", text: `Neto ${fmtMin(night.net_min)}` }),
+    el("span", { class: "badge badge-ok", text: `Eficiencia ${night.efficiency_pct} %` }),
+    shr
+      ? el("span", {
+          class: night.hr_aligned ? "badge badge-ok" : "badge badge-warn",
+          text: `Pulso noche ${shr.mean} bpm (${shr.min}–${shr.max})`,
+        })
+      : null,
+    sp
+      ? el("span", {
+          class: sp.lt90 > 0 ? "badge badge-alert" : "badge badge-ok",
+          text: `SpO₂ ${sp.min}–${sp.max} % (${sp.lt90} <90 %)`,
+        })
+      : null,
+    night.score ? el("span", { class: "badge badge-info", text: `Pts ${night.score}*` }) : null
+  );
+
+  if (selDay === latestBioDay && data.agent_audit?.sleep_interpretation) {
+    interpEl.textContent = data.agent_audit.sleep_interpretation;
+  } else {
+    interpEl.textContent = `Noche ${night.date}: ${fmtMin(night.net_min)} netos (${night.start_hhmm}–${night.end_hhmm}), eficiencia ${night.efficiency_pct} %, rHR ${night.rhr ?? "—"} bpm${
+      shr ? `, pulso nocturno medio ${shr.mean} bpm` : ""
+    }${night.hrv_rmssd ? `, HRV ${night.hrv_rmssd} ms` : ""}${sp ? `, SpO₂ ${sp.min}–${sp.max} %` : ""}.`;
+  }
+
+  // ---- Gráfica Multimodal Unificada SVG (Fases + Pulso nocturno + SpO2 nocturno) ----
+  const stages = night.raw_stages || [];
+  const hrPts = night.night_hr_points || [];
+  const spo2Pts = night.night_spo2_points || [];
+
+  if (!stages.length) {
+    emptyChart(multiBox, "Esta noche no contiene bloques de fases para graficar.");
+  } else {
+    const W = 840;
+    const H = 310;
+    const m = { t: 22, r: 52, b: 56, l: 52 };
+    const iw = W - m.l - m.r;
+    const ih = H - m.t - m.b;
+    const stripY = m.t + ih + 8;
+    const stripH = 18;
+
+    const minT = stages[0].start_rel;
+    const maxT = stages[stages.length - 1].stop_rel + 1;
+    const xAt = (t) => m.l + ((t - minT) / Math.max(1, maxT - minT)) * iw;
+
+    // Rango izquierdo (FC nocturna)
+    const hrVals = hrPts.map((p) => p[1]);
+    const hrMin = hrVals.length ? Math.max(35, Math.floor(Math.min(...hrVals) - 5)) : 45;
+    const hrMax = hrVals.length ? Math.ceil(Math.max(...hrVals) + 6) : 95;
+    const yHr = (v) => m.t + ih - ((v - hrMin) / Math.max(1, hrMax - hrMin)) * ih;
+
+    // Rango derecho (SpO2: 82..100%)
+    const spVals = spo2Pts.map((p) => p.spo2);
+    const spMin = spVals.length ? Math.min(86, Math.floor(Math.min(...spVals) - 2)) : 86;
+    const spMax = 100;
+    const ySp = (v) => m.t + ih - ((v - spMin) / Math.max(1, spMax - spMin)) * ih;
+
+    const stageMeta = {
+      deep: { label: "Profundo", color: "var(--indigo)", opacity: "0.24" },
+      rem: { label: "REM", color: "var(--violet)", opacity: "0.22" },
+      light: { label: "Ligero", color: "var(--sky)", opacity: "0.11" },
+      wake: { label: "Despierto", color: "var(--amber)", opacity: "0.26" },
+    };
+
+    const svg = svgEl("svg", {
+      viewBox: `0 0 ${W} ${H}`,
+      class: "chart-svg",
+      role: "img",
+      "aria-label": `Gráfica nocturna multimodal de fases, pulso y SpO₂ para ${night.date}`,
+    });
+
+    // Gradiente sutil para área de pulso
+    const gradId = `night-hr-grad-${night.date}`;
+    const defs = svgEl("defs", {}, [
+      svgEl("linearGradient", { id: gradId, x1: "0", y1: "0", x2: "0", y2: "1" }, [
+        svgEl("stop", { offset: "0%", "stop-color": "var(--coral)", "stop-opacity": "0.28" }),
+        svgEl("stop", { offset: "100%", "stop-color": "var(--coral)", "stop-opacity": "0.02" }),
+      ]),
+    ]);
+    svg.append(defs);
+
+    // 1) Capa de Fases del sueño (bandas verticales traslúcidas + cinta inferior nítida)
+    if (state.nightShowStages) {
+      stages.forEach((seg, idx) => {
+        const sm = stageMeta[seg.stage] || stageMeta.light;
+        const x1 = xAt(seg.start_rel);
+        const x2 = xAt(seg.stop_rel + 1);
+        const w = Math.max(1.5, x2 - x1);
+        svg.append(
+          svgEl("rect", {
+            x: x1,
+            y: m.t,
+            width: w,
+            height: ih,
+            fill: sm.color,
+            opacity: sm.opacity,
+          }),
+          svgEl("rect", {
+            x: x1,
+            y: stripY,
+            width: w,
+            height: stripH,
+            rx: 2,
+            fill: sm.color,
+            class: "svg-seg-anim",
+            delayMs: Math.min(idx * 10, 320),
+          })
+        );
+      });
+    }
+
+    // Rejilla horizontal + ejes Y (Izquierda = bpm, Derecha = SpO2 %)
+    for (let k = 0; k <= 4; k++) {
+      const y = m.t + (k / 4) * ih;
+      const hVal = Math.round(hrMax - (k / 4) * (hrMax - hrMin));
+      const sVal = Math.round(spMax - (k / 4) * (spMax - spMin));
+      svg.append(
+        svgEl("line", { x1: m.l, y1: y, x2: W - m.r, y2: y, class: "chart-grid-line" }),
+        svgEl("text", { x: m.l - 7, y: y + 4, "text-anchor": "end", class: "chart-axis-text", fill: "var(--coral)" }, [
+          document.createTextNode(`${hVal}`),
+        ]),
+        svgEl("text", { x: W - m.r + 7, y: y + 4, "text-anchor": "start", class: "chart-axis-text", fill: "var(--emerald)" }, [
+          document.createTextNode(`${sVal}%`),
+        ])
+      );
+    }
+
+    // Títulos de ejes Y
+    svg.append(
+      svgEl("text", { x: m.l - 6, y: m.t - 8, "text-anchor": "end", class: "chart-axis-text", fill: "var(--coral)" }, [
+        document.createTextNode("FC bpm"),
+      ]),
+      svgEl("text", { x: W - m.r + 6, y: m.t - 8, "text-anchor": "start", class: "chart-axis-text", fill: "var(--emerald)" }, [
+        document.createTextNode("SpO₂ %"),
+      ])
+    );
+
+    // 2) Capa de Pulso nocturno (curva Catmull-Rom)
+    if (state.nightShowHr && hrPts.length >= 2) {
+      const coords = hrPts
+        .filter((p) => p[0] >= minT && p[0] <= maxT)
+        .map((p) => ({ x: xAt(p[0]), y: yHr(p[1]), rel: p[0], hr: p[1] }));
+      if (coords.length >= 2) {
+        const lineD = smoothPath(coords, 0.22);
+        const areaD = `${lineD} L ${coords[coords.length - 1].x.toFixed(1)} ${(m.t + ih).toFixed(1)} L ${coords[0].x.toFixed(1)} ${(m.t + ih).toFixed(1)} Z`;
+        svg.append(svgEl("path", { d: areaD, fill: `url(#${gradId})` }));
+        const hrPath = svgEl("path", {
+          d: lineD,
+          fill: "none",
+          stroke: "var(--coral)",
+          "stroke-width": "2.3",
+          "stroke-linecap": "round",
+        });
+        svg.append(hrPath);
+        animateSvgPath(hrPath, 760);
+        svg.append(
+          svgEl("path", {
+            d: lineD,
+            stroke: "var(--text)",
+            "stroke-width": "2.2",
+            opacity: "0.42",
+            class: "svg-pulse-sweep",
+          })
+        );
+      }
+    }
+
+    // 3) Capa de SpO2 nocturno (línea 90% + puntos discretos coloreados)
+    if (state.nightShowSpo2 && spo2Pts.length) {
+      if (spMin <= 90) {
+        const y90 = ySp(90);
+        svg.append(
+          svgEl("line", {
+            x1: m.l,
+            y1: y90,
+            x2: W - m.r,
+            y2: y90,
+            stroke: "var(--coral)",
+            opacity: "0.5",
+            class: "chart-ref-line",
+          })
+        );
+      }
+      spo2Pts.forEach((pt) => {
+        if (pt.rel_min < minT - 5 || pt.rel_min > maxT + 5) return;
+        const cx = Math.max(m.l, Math.min(W - m.r, xAt(pt.rel_min)));
+        const cy = ySp(pt.spo2);
+        const col = pt.spo2 < 90 ? "var(--coral)" : pt.spo2 < 94 ? "var(--amber)" : "var(--emerald)";
+        svg.append(
+          svgEl("circle", {
+            cx,
+            cy,
+            r: pt.spo2 < 90 ? 5.2 : 3.6,
+            fill: col,
+            stroke: "var(--surface)",
+            "stroke-width": "1.2",
+            class: "svg-dot-anim",
+          })
+        );
+      });
+    }
+
+    // Etiquetas de reloj cada 1–2 horas en el eje X
+    const spanMin = maxT - minT;
+    const tickStep = spanMin > 420 ? 120 : 60;
+    const firstTick = Math.ceil(minT / 60) * 60;
+    for (let t = firstTick; t <= maxT; t += tickStep) {
+      svg.append(
+        svgEl("text", { x: xAt(t), y: H - 8, "text-anchor": "middle", class: "chart-axis-text" }, [
+          document.createTextNode(fmtRelMinToClock(t)),
+        ])
+      );
+    }
+
+    // Scrubber multimodal 60fps: cruza hora + fase + pulso + SpO2 más cercano
+    const scrubSamples = [];
+    for (let t = minT; t <= maxT; t += 2) {
+      scrubSamples.push({ rel: t });
+    }
+    const findStageAt = (rel) => {
+      const seg = stages.find((s) => rel >= s.start_rel && rel <= s.stop_rel + 1);
+      return seg ? (stageMeta[seg.stage]?.label || seg.stage) : "—";
+    };
+    const findNearestHr = (rel) => {
+      if (!hrPts.length) return null;
+      let best = hrPts[0];
+      let bd = Math.abs(best[0] - rel);
+      for (const p of hrPts) {
+        const d = Math.abs(p[0] - rel);
+        if (d < bd) {
+          bd = d;
+          best = p;
+        }
+      }
+      return bd <= 6 ? best[1] : null;
+    };
+    const findNearestSpo2 = (rel) => {
+      if (!spo2Pts.length) return null;
+      let best = spo2Pts[0];
+      let bd = Math.abs(best.rel_min - rel);
+      for (const p of spo2Pts) {
+        const d = Math.abs(p.rel_min - rel);
+        if (d < bd) {
+          bd = d;
+          best = p;
+        }
+      }
+      return bd <= 12 ? best.spo2 : null;
+    };
+
+    attachScrubber(
+      svg,
+      { l: m.l, t: m.t, iw, ih },
+      scrubSamples,
+      (it) => xAt(it.rel),
+      (it) => {
+        const hv = findNearestHr(it.rel);
+        return hv !== null ? yHr(hv) : m.t + ih * 0.5;
+      },
+      "var(--cyan)",
+      (it, cx, cy) => {
+        const clock = fmtRelMinToClock(it.rel);
+        const stg = findStageAt(it.rel);
+        const hv = findNearestHr(it.rel);
+        const sv = findNearestSpo2(it.rel);
+        const hrTxt = hv !== null ? `${hv} bpm` : "sin lectura";
+        const spTxt = sv !== null ? `${sv} %` : "sin lectura cercana";
+        readoutEl.textContent = `${night.date} · ${clock} · Fase: ${stg} · Pulso: ${hrTxt} · SpO₂: ${spTxt} · Respiración: null`;
+        showTooltip(
+          `${night.date} ${clock}\nFase: ${stg}\nPulso: ${hrTxt}\nSpO₂: ${spTxt}\nRespiración: sin dato exportado`,
+          cx,
+          cy
+        );
+      },
+      () => {
+        readoutEl.textContent = defaultReadout;
+      }
+    );
+
+    multiBox.replaceChildren(svg);
+  }
+
+  // Medidores visuales de rangos (5 filas)
+  const statusMap = {
+    ok: { txt: "En rango", cls: "badge-ok" },
+    low: { txt: "Bajo ref.", cls: "badge-warn" },
+    high: { txt: "Sobre ref.", cls: "badge-info" },
+  };
+  const colorVar = {
+    cyan: "var(--cyan)",
+    indigo: "var(--indigo)",
+    violet: "var(--violet)",
+    sky: "var(--sky)",
+    emerald: "var(--emerald)",
+  };
+
+  metersBox.replaceChildren(
+    ...(night.meters || []).map((mt) => {
+      const span = Math.max(0.1, mt.scale_max - mt.scale_min);
+      const clampPct = (v) => Math.max(0, Math.min(100, ((v - mt.scale_min) / span) * 100));
+      const refLeft = clampPct(mt.ref_min);
+      const refWidth = Math.max(3, clampPct(mt.ref_max) - refLeft);
+      const valPct = clampPct(mt.value);
+      const st = statusMap[mt.status] || statusMap.ok;
+      const badgeCls = mt.id === "wake" && mt.status === "high" ? "badge-warn" : st.cls;
+      const dotCol = colorVar[mt.color] || "var(--cyan)";
+
+      const refZone = el("div", { class: "meter-ref-zone" });
+      refZone.style.left = `${refLeft}%`;
+      refZone.style.width = `${refWidth}%`;
+
+      const pin = el("div", { class: "meter-pin" });
+      pin.style.left = `${valPct}%`;
+      pin.style.backgroundColor = dotCol;
+      pin.style.color = dotCol;
+
+      return el("div", { class: "meter-row" }, [
+        el("div", { class: "meter-top" }, [
+          el("span", { class: "meter-title" }, [
+            el("i", { class: `swatch sw-${mt.color}`, "aria-hidden": "true" }),
+            mt.label,
+          ]),
+          el("span", { class: "meter-val" }, [
+            mt.display,
+            el("span", { class: `badge ${badgeCls}`, text: st.txt }),
+          ]),
+        ]),
+        el("div", { class: "meter-track", role: "presentation" }, [refZone, pin]),
+        el("div", { class: "meter-meta" }, [
+          el("span", { text: `Ref.: ${mt.ref_label}` }),
+          el("span", { text: `Escala ${mt.scale_min}–${mt.scale_max} ${mt.unit}` }),
+        ]),
+        el("p", { class: "meter-meaning", text: mt.meaning }),
+      ]);
+    })
+  );
+}
+
+// -------------------- Curva de Pulso del Día (animada + scrubber en vivo) --------------------
+
+function renderDayHrChart(data) {
+  const box = document.getElementById("chart-day-hr");
+  const note = document.getElementById("chart-day-hr-note");
+  const readout = document.getElementById("day-hr-readout");
+  const alignBadge = document.getElementById("day-hr-align-badge");
+  const details = data.watch_days_detail || {};
+  const dayObj = details[state.selectedDay];
+
+  if (!dayObj || !dayObj.hr_audit?.binned_5m?.length) {
+    const bioDays = Object.keys(details).sort().map(fmtShortDate).join(", ");
+    alignBadge.textContent = "Sin BioSync";
+    alignBadge.className = "badge badge-info";
+    readout.textContent = `${state.selectedDay} · Sin serie minuto a minuto`;
+    emptyChart(
+      box,
+      `El ${state.selectedDay} no tiene snapshot de BioSync.${bioDays ? ` Usa ← / → arriba para ver: ${bioDays}.` : ""}`
+    );
+    note.textContent = "";
+    return;
+  }
+
+  const hr = dayObj.hr_audit;
+  const sl = dayObj.sleep;
+  const pts = hr.binned_5m;
+
+  alignBadge.textContent = hr.aligned ? "Alineado 1:1" : `Desfasado −${hr.missing_min ?? "?"}m`;
+  alignBadge.className = `badge ${hr.aligned ? "badge-ok" : "badge-warn"}`;
+  const defaultReadout = `${state.selectedDay} · Desliza el puntero para leer cualquier bloque de 5 min`;
+  readout.textContent = defaultReadout;
+
+  const W = 560;
+  const H = 235;
+  const m = { t: 18, r: 16, b: 30, l: 42 };
+  const iw = W - m.l - m.r;
+  const ih = H - m.t - m.b;
+
+  const maxIdx = Math.max(pts[pts.length - 1].min_idx + 5, 60);
+  const allVals = pts.flatMap((p) => [p.min, p.max]);
+  const yMinVal = Math.max(35, Math.floor(Math.min(...allVals) - 6));
+  const yMaxVal = Math.ceil(Math.max(...allVals) + 8);
+  const xAt = (idx) => m.l + (idx / maxIdx) * iw;
+  const yAt = (v) => m.t + ih - ((v - yMinVal) / Math.max(1, yMaxVal - yMinVal)) * ih;
+
+  const svg = svgEl("svg", {
+    viewBox: `0 0 ${W} ${H}`,
+    class: "chart-svg",
+    role: "img",
+    "aria-label": `Curva de pulso diario del ${state.selectedDay}`,
+  });
+
+  if (sl && sl.start_rel_min !== null && sl.end_rel_min !== null) {
+    const s0 = Math.max(0, sl.start_rel_min);
+    const e0 = Math.min(maxIdx, sl.end_rel_min);
+    if (e0 > s0) {
+      svg.append(
+        svgEl("rect", {
+          x: xAt(s0),
+          y: m.t,
+          width: xAt(e0) - xAt(s0),
+          height: ih,
+          fill: "var(--indigo)",
+          opacity: hr.aligned ? "0.18" : "0.09",
+        })
+      );
+    }
+  }
+
+  for (let k = 0; k <= 4; k++) {
+    const y = m.t + (k / 4) * ih;
+    const val = Math.round(yMaxVal - (k / 4) * (yMaxVal - yMinVal));
+    svg.append(
+      svgEl("line", { x1: m.l, y1: y, x2: W - m.r, y2: y, class: "chart-grid-line" }),
+      svgEl("text", { x: m.l - 6, y: y + 4, "text-anchor": "end", class: "chart-axis-text" }, [
+        document.createTextNode(`${val}`),
+      ])
+    );
+  }
+
+  // Banda min-max
+  const upper = pts.map((p) => `${xAt(p.min_idx).toFixed(1)},${yAt(p.max).toFixed(1)}`);
+  const lower = [...pts].reverse().map((p) => `${xAt(p.min_idx).toFixed(1)},${yAt(p.min).toFixed(1)}`);
+  svg.append(svgEl("polygon", { points: [...upper, ...lower].join(" "), fill: "var(--coral)", opacity: "0.15" }));
+
+  // Curva suave + pulso animado viajero
+  const coords = pts.map((p) => ({ x: xAt(p.min_idx), y: yAt(p.mean) }));
+  const dPath = smoothPath(coords);
+  const basePath = svgEl("path", { d: dPath, fill: "none", stroke: "var(--coral)", "stroke-width": "2" });
+  const glowSweep = svgEl("path", {
+    d: dPath,
+    stroke: "#ffffff",
+    "stroke-width": "2.4",
+    opacity: "0.7",
+    class: "svg-pulse-sweep",
+  });
+  svg.append(basePath, glowSweep);
+  animateSvgPath(basePath, 650);
+
+  for (let h = 0; h * 60 <= maxIdx; h += 3) {
+    svg.append(
+      svgEl("text", { x: xAt(h * 60), y: H - 8, "text-anchor": "middle", class: "chart-axis-text" }, [
+        document.createTextNode(hr.aligned ? `${String(h).padStart(2, "0")}:00` : `+${h}h`),
+      ])
+    );
+  }
+
+  attachScrubber(
+    svg,
+    { l: m.l, t: m.t, iw, ih },
+    pts,
+    (p) => xAt(p.min_idx),
+    (p) => yAt(p.mean),
+    "var(--coral)",
+    (p, cx, cy) => {
+      const tLbl = hr.aligned ? fmtMinOfDay(p.min_idx) : `índice ${p.min_idx}`;
+      const inSleep =
+        sl && sl.start_rel_min !== null && p.min_idx >= sl.start_rel_min && p.min_idx <= sl.end_rel_min ? " · Sueño" : "";
+      readout.textContent = `${state.selectedDay} · ${tLbl}${inSleep} → ${p.mean} bpm (mín ${p.min} / máx ${p.max})`;
+      showTooltip(`${state.selectedDay} · ${tLbl}${inSleep}\nMedia 5m: ${p.mean} bpm\nRango: ${p.min}–${p.max} bpm`, cx, cy);
+    },
+    () => {
+      readout.textContent = defaultReadout;
+    }
+  );
+
+  box.replaceChildren(svg);
+  const slHr = hr.sleep_hr
+    ? `Sueño: media ${hr.sleep_hr.mean} bpm (mín ${hr.sleep_hr.min}, máx ${hr.sleep_hr.max})`
+    : "";
+  note.textContent = `${hr.len}/${hr.expected_min ?? "?"} min registrados${slHr ? ` · ${slHr}` : ""}`;
+}
+
+// -------------------- Curvas de Tendencias --------------------
+
+function renderRecoveryChart(data) {
+  const box = document.getElementById("chart-recovery");
+  const note = document.getElementById("chart-recovery-note");
+  const series = (data.daily_series || []).slice(-14);
+  if (!series.length) {
+    emptyChart(box, "Sin datos suficientes.");
+    return;
+  }
+
+  const W = 560;
+  const H = 235;
+  const m = { t: 18, r: 44, b: 30, l: 42 };
+  const iw = W - m.l - m.r;
+  const ih = H - m.t - m.b;
+  const n = series.length;
+  const xAt = (i) => m.l + (n === 1 ? iw / 2 : (i / (n - 1)) * iw);
+
+  const hrvs = series.map((d) => d.hrv_rmssd).filter((v) => v !== null);
+  const rhrs = series.map((d) => d.rhr).filter((v) => v !== null);
+  const loads = series.map((d) => d.training_load || 0);
+
+  const hrvMin = hrvs.length ? Math.max(20, Math.floor(Math.min(...hrvs) - 10)) : 40;
+  const hrvMax = hrvs.length ? Math.ceil(Math.max(...hrvs) + 10) : 110;
+  const rhrMin = rhrs.length ? Math.max(35, Math.floor(Math.min(...rhrs) - 6)) : 45;
+  const rhrMax = rhrs.length ? Math.ceil(Math.max(...rhrs) + 6) : 75;
+  const loadMax = Math.max(30, ...loads);
+
+  const yHrv = (v) => m.t + ih - ((v - hrvMin) / Math.max(1, hrvMax - hrvMin)) * ih;
+  const yRhr = (v) => m.t + ih - ((v - rhrMin) / Math.max(1, rhrMax - rhrMin)) * ih;
+  const hLoad = (v) => (v / loadMax) * (ih * 0.55);
+
+  const svg = svgEl("svg", {
+    viewBox: `0 0 ${W} ${H}`,
+    class: "chart-svg",
+    role: "img",
+    "aria-label": "Gráfica de HRV, FC en reposo y carga diaria",
+  });
+
+  // Banda SWC de fondo si existe
+  const autoAlgo = data.algorithm_audit?.algorithms?.find((a) => a.id === "autonomic");
+  if (autoAlgo?.stats?.swc_lo_ms && autoAlgo?.stats?.swc_hi_ms) {
+    const yT = yHrv(autoAlgo.stats.swc_hi_ms);
+    const yB = yHrv(autoAlgo.stats.swc_lo_ms);
+    svg.append(
+      svgEl("rect", {
+        x: m.l,
+        y: yT,
+        width: iw,
+        height: Math.max(3, yB - yT),
+        fill: "var(--cyan)",
+        opacity: "0.11",
+      })
+    );
+  }
+
+  for (let k = 0; k <= 4; k++) {
+    const y = m.t + (k / 4) * ih;
+    svg.append(svgEl("line", { x1: m.l, y1: y, x2: W - m.r, y2: y, class: "chart-grid-line" }));
+    svg.append(
+      svgEl("text", { x: m.l - 6, y: y + 4, "text-anchor": "end", class: "chart-axis-text" }, [
+        document.createTextNode(`${Math.round(hrvMax - (k / 4) * (hrvMax - hrvMin))}`),
+      ]),
+      svgEl("text", { x: W - m.r + 6, y: y + 4, "text-anchor": "start", class: "chart-axis-text" }, [
+        document.createTextNode(`${Math.round(rhrMax - (k / 4) * (rhrMax - rhrMin))}`),
+      ])
+    );
+  }
+
+  // Línea guía vertical del día seleccionado
+  const selIdx = series.findIndex((d) => d.date === state.selectedDay);
+  if (selIdx >= 0) {
+    svg.append(
+      svgEl("line", {
+        x1: xAt(selIdx),
+        y1: m.t,
+        x2: xAt(selIdx),
+        y2: m.t + ih,
+        stroke: "var(--violet)",
+        "stroke-width": "1.4",
+        "stroke-dasharray": "3 3",
+      })
+    );
+  }
+
+  const barW = Math.min(24, Math.max(8, iw / Math.max(n * 2.1, 1)));
+  series.forEach((d, i) => {
+    if (d.training_load > 0) {
+      const bh = hLoad(d.training_load);
+      const rect = svgEl("rect", {
+        x: xAt(i) - barW / 2,
+        y: m.t + ih - bh,
+        width: barW,
+        height: bh,
+        rx: 3,
+        fill: "var(--amber)",
+        opacity: "0.28",
+        class: "svg-bar-anim",
+        delayMs: i * 35,
+      });
+      rect.addEventListener("click", () => setSelectedDay(d.date));
+      bindHoverTooltip(rect, () => `${d.date}\nCarga diaria: ${d.training_load}\n(Clic para seleccionar día)`);
+      svg.append(rect);
+    }
+  });
+
+  const hrvCoords = series
+    .map((d, i) => (d.hrv_rmssd !== null ? { x: xAt(i), y: yHrv(d.hrv_rmssd) } : null))
+    .filter(Boolean);
+  if (hrvCoords.length >= 2) {
+    const p = svgEl("path", { d: smoothPath(hrvCoords), fill: "none", stroke: "var(--cyan)", "stroke-width": "2.5" });
+    svg.append(p);
+    animateSvgPath(p, 640);
+  }
+
+  const rhrCoords = series
+    .map((d, i) => (d.rhr !== null ? { x: xAt(i), y: yRhr(d.rhr) } : null))
+    .filter(Boolean);
+  if (rhrCoords.length >= 2) {
+    svg.append(
+      svgEl("path", {
+        d: smoothPath(rhrCoords),
+        fill: "none",
+        stroke: "var(--coral)",
+        "stroke-width": "2.2",
+        "stroke-dasharray": "5 3",
+      })
+    );
+  }
+
+  const stepX = n > 10 ? 2 : 1;
+  series.forEach((d, i) => {
+    const cx = xAt(i);
+    if (i % stepX === 0 || i === n - 1) {
+      svg.append(
+        svgEl("text", { x: cx, y: H - 8, "text-anchor": "middle", class: "chart-axis-text" }, [
+          document.createTextNode(fmtShortDate(d.date)),
+        ])
+      );
+    }
+    if (d.hrv_rmssd !== null) {
+      const c = svgEl("circle", { cx, cy: yHrv(d.hrv_rmssd), r: 4.5, fill: "var(--cyan)", class: "svg-dot-anim" });
+      c.addEventListener("click", () => setSelectedDay(d.date));
+      bindHoverTooltip(c, () => `${d.date}\nHRV rMSSD: ${d.hrv_rmssd} ms (ln ${d.ln_hrv})\nrHR: ${d.rhr ?? "—"} bpm\nCarga: ${d.training_load}`);
+      svg.append(c);
+    }
+    if (d.rhr !== null) {
+      const c = svgEl("circle", { cx, cy: yRhr(d.rhr), r: 4.1, fill: "var(--coral)", class: "svg-dot-anim" });
+      c.addEventListener("click", () => setSelectedDay(d.date));
+      bindHoverTooltip(c, () => `${d.date}\nrHR: ${d.rhr} bpm\nHRV: ${d.hrv_rmssd ?? "—"} ms\nCarga: ${d.training_load}`);
+      svg.append(c);
+    }
+  });
+
+  box.replaceChildren(svg);
+  note.textContent = `Eje izq.: HRV (${hrvMin}–${hrvMax} ms) · Eje der.: rHR (${rhrMin}–${rhrMax} bpm) · Línea morada: día seleccionado (${state.selectedDay}).`;
+}
+
+function renderSleepChart(data) {
+  const box = document.getElementById("chart-sleep");
+  const note = document.getElementById("chart-sleep-note");
+  const series = (data.daily_series || []).slice(-14);
+  if (!series.length) {
+    emptyChart(box, "Sin datos de sueño.");
+    return;
+  }
+
+  const W = 560;
+  const H = 235;
+  const m = { t: 18, r: 16, b: 30, l: 42 };
+  const iw = W - m.l - m.r;
+  const ih = H - m.t - m.b;
+  const n = series.length;
+  const maxMin = Math.max(540, ...series.map((d) => d.sleep_total_min || 0)) + 30;
+  const maxH = Math.ceil(maxMin / 120) * 2;
+  const yMin = (mins) => m.t + ih - (mins / (maxH * 60)) * ih;
+
+  const svg = svgEl("svg", {
+    viewBox: `0 0 ${W} ${H}`,
+    class: "chart-svg",
+    role: "img",
+    "aria-label": "Gráfica de horas de sueño y fases nocturnas",
+  });
+
+  for (let h = 0; h <= maxH; h += 2) {
+    const y = yMin(h * 60);
+    svg.append(
+      svgEl("line", { x1: m.l, y1: y, x2: W - m.r, y2: y, class: "chart-grid-line" }),
+      svgEl("text", { x: m.l - 6, y: y + 4, "text-anchor": "end", class: "chart-axis-text" }, [
+        document.createTextNode(`${h}h`),
+      ])
+    );
+  }
+
+  svg.append(
+    svgEl("line", {
+      x1: m.l,
+      y1: yMin(420),
+      x2: W - m.r,
+      y2: yMin(420),
+      stroke: "var(--emerald)",
+      class: "chart-ref-line",
+    })
+  );
+
+  const slot = iw / n;
+  const barW = Math.min(34, Math.max(10, slot * 0.62));
+  const stepX = n > 10 ? 2 : 1;
+
+  series.forEach((d, i) => {
+    const cx = m.l + slot * i + slot / 2;
+    const x = cx - barW / 2;
+    if (d.date === state.selectedDay) {
+      svg.append(
+        svgEl("rect", {
+          x: x - 4,
+          y: m.t,
+          width: barW + 8,
+          height: ih,
+          rx: 5,
+          fill: "var(--violet)",
+          opacity: "0.14",
+        })
+      );
+    }
+    if (i % stepX === 0 || i === n - 1) {
+      svg.append(
+        svgEl("text", { x: cx, y: H - 8, "text-anchor": "middle", class: "chart-axis-text" }, [
+          document.createTextNode(fmtShortDate(d.date)),
+        ])
+      );
+    }
+    if (!d.sleep_net_min) return;
+
+    const g = svgEl("g", { class: "svg-bar-anim", delayMs: i * 40 });
+    const hasStages = d.deep_min !== null && d.rem_min !== null && d.light_min !== null;
+
+    if (hasStages) {
+      let acc = 0;
+      for (const p of [
+        { mins: d.deep_min, fill: "var(--indigo)" },
+        { mins: d.rem_min, fill: "var(--violet)" },
+        { mins: d.light_min, fill: "var(--sky)" },
+      ]) {
+        if (!p.mins) continue;
+        g.append(
+          svgEl("rect", {
+            x,
+            y: yMin(acc + p.mins),
+            width: barW,
+            height: Math.max(1, yMin(acc) - yMin(acc + p.mins)),
+            fill: p.fill,
+          })
+        );
+        acc += p.mins;
+      }
+    } else {
+      g.append(
+        svgEl("rect", {
+          x,
+          y: yMin(d.sleep_net_min),
+          width: barW,
+          height: Math.max(1, yMin(0) - yMin(d.sleep_net_min)),
+          rx: 3,
+          fill: "var(--slate)",
+          opacity: "0.75",
+        })
+      );
+    }
+    g.addEventListener("click", () => setSelectedDay(d.date));
+    bindHoverTooltip(
+      g,
+      () =>
+        `${d.date}${d.sleep_start ? ` (${d.sleep_start}–${d.sleep_end})` : ""}\nSueño neto: ${fmtMin(d.sleep_net_min)} · Pts*: ${d.sleep_score ?? "—"}${
+          hasStages ? `\nProfundo: ${d.deep_min}m · REM: ${d.rem_min}m · Ligero: ${d.light_min}m` : "\n(Solo total Intervals.icu)"
+        }\n(Clic para seleccionar día)`
+    );
+    svg.append(g);
+  });
+
+  box.replaceChildren(svg);
+  note.textContent = `Línea verde: referencia 7 h · Media 7d: ${fmtMin(data.rolling_7d?.sleep_avg_min)} · Clic en cualquier barra para navegar a ese día.`;
+}
+
+function renderSpo2Chart(data) {
+  const box = document.getElementById("chart-spo2");
+  const note = document.getElementById("chart-spo2-note");
+  const readout = document.getElementById("spo2-readout");
+  const pts = data.spo2_series || [];
+  if (pts.length < 2) {
+    emptyChart(box, "Aún no hay suficientes muestras de SpO₂.");
+    return;
+  }
+
+  const defaultReadout = "Lecturas deduplicadas · desliza para inspeccionar hora y valor exacto";
+  readout.textContent = defaultReadout;
+
+  const W = 560;
+  const H = 235;
+  const m = { t: 18, r: 16, b: 30, l: 42 };
+  const iw = W - m.l - m.r;
+  const ih = H - m.t - m.b;
+
+  const tMin = pts[0].ts;
+  const tMax = pts[pts.length - 1].ts;
+  const yMinVal = Math.min(84, Math.min(...pts.map((p) => p.spo2)) - 2);
+  const yMaxVal = 100;
+  const xAt = (ts) => m.l + ((ts - tMin) / Math.max(1, tMax - tMin)) * iw;
+  const yAt = (v) => m.t + ih - ((v - yMinVal) / Math.max(1, yMaxVal - yMinVal)) * ih;
+
+  const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, class: "chart-svg", role: "img", "aria-label": "Serie temporal de SpO2" });
+
+  for (const tick of [100, 94, 90, 85]) {
+    if (tick < yMinVal) continue;
+    const y = yAt(tick);
+    svg.append(
+      svgEl("line", {
+        x1: m.l,
+        y1: y,
+        x2: W - m.r,
+        y2: y,
+        class: tick === 94 || tick === 90 ? "chart-ref-line" : "chart-grid-line",
+        stroke: tick === 90 ? "var(--coral)" : tick === 94 ? "var(--amber)" : null,
+      }),
+      svgEl("text", { x: m.l - 6, y: y + 4, "text-anchor": "end", class: "chart-axis-text" }, [
+        document.createTextNode(`${tick}%`),
+      ])
+    );
+  }
+
+  let seg = [];
+  const flushSeg = () => {
+    if (seg.length >= 2) {
+      const p = svgEl("path", { d: smoothPath(seg, 0.16), fill: "none", stroke: "var(--emerald)", "stroke-width": "1.7", opacity: "0.75" });
+      svg.append(p);
+      animateSvgPath(p, 560);
+    }
+    seg = [];
+  };
+  pts.forEach((p, idx) => {
+    if (idx > 0 && p.ts - pts[idx - 1].ts > 5400) flushSeg();
+    seg.push({ x: xAt(p.ts), y: yAt(p.spo2) });
+  });
+  flushSeg();
+
+  pts.forEach((p) => {
+    const color = p.spo2 < 90 ? "var(--coral)" : p.spo2 < 94 ? "var(--amber)" : "var(--emerald)";
+    svg.append(svgEl("circle", { cx: xAt(p.ts), cy: yAt(p.spo2), r: p.spo2 < 90 ? 4.2 : p.spo2 < 94 ? 3.2 : 2.1, fill: color }));
+  });
+
+  for (let k = 0; k <= 3; k++) {
+    const ts = tMin + (k / 3) * (tMax - tMin);
+    const dt = new Date(ts * 1000);
+    const lbl = `${String(dt.getDate()).padStart(2, "0")}/${String(dt.getMonth() + 1).padStart(2, "0")} ${String(dt.getHours()).padStart(2, "0")}h`;
+    svg.append(
+      svgEl("text", { x: xAt(ts), y: H - 8, "text-anchor": k === 0 ? "start" : k === 3 ? "end" : "middle", class: "chart-axis-text" }, [
+        document.createTextNode(lbl),
+      ])
+    );
+  }
+
+  attachScrubber(
+    svg,
+    { l: m.l, t: m.t, iw, ih },
+    pts,
+    (p) => xAt(p.ts),
+    (p) => yAt(p.spo2),
+    "var(--emerald)",
+    (p, cx, cy) => {
+      readout.textContent = `${p.iso} → SpO₂ ${p.spo2} %`;
+      showTooltip(`${p.iso}\nSpO₂: ${p.spo2} %`, cx, cy);
+    },
+    () => {
+      readout.textContent = defaultReadout;
+    }
+  );
+
+  box.replaceChildren(svg);
+  const lt90 = pts.filter((p) => p.spo2 < 90).length;
+  const lt94 = pts.filter((p) => p.spo2 < 94).length;
+  note.textContent = `${pts.length} lecturas (${pts[0].iso} → ${pts[pts.length - 1].iso}) · <94 %: ${lt94} · <90 %: ${lt90}.`;
+}
+
+function renderStressPaiChart(data) {
+  const box = document.getElementById("chart-stress-pai");
+  const note = document.getElementById("chart-stress-pai-note");
+  const series = (data.daily_series || []).slice(-10);
+  if (!series.length) {
+    emptyChart(box, "Sin datos de estrés ni PAI.");
+    return;
+  }
+
+  const W = 560;
+  const H = 225;
+  const m = { t: 18, r: 16, b: 30, l: 38 };
+  const iw = W - m.l - m.r;
+  const ih = H - m.t - m.b;
+  const n = series.length;
+  const maxVal = Math.max(60, ...series.map((d) => Math.max(d.stress_avg || 0, d.pai_daily || 0)));
+  const yAt = (v) => m.t + ih - (v / maxVal) * ih;
+
+  const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, class: "chart-svg", role: "img", "aria-label": "Estrés diario y PAI" });
+
+  for (let k = 0; k <= 4; k++) {
+    const y = m.t + (k / 4) * ih;
+    svg.append(
+      svgEl("line", { x1: m.l, y1: y, x2: W - m.r, y2: y, class: "chart-grid-line" }),
+      svgEl("text", { x: m.l - 6, y: y + 4, "text-anchor": "end", class: "chart-axis-text" }, [
+        document.createTextNode(`${Math.round(maxVal - (k / 4) * maxVal)}`),
+      ])
+    );
+  }
+
+  const slot = iw / n;
+  const bw = Math.min(16, Math.max(6, slot * 0.34));
+  series.forEach((d, i) => {
+    const cx = m.l + slot * i + slot / 2;
+    svg.append(
+      svgEl("text", { x: cx, y: H - 8, "text-anchor": "middle", class: "chart-axis-text" }, [
+        document.createTextNode(fmtShortDate(d.date)),
+      ])
+    );
+    if (d.stress_avg) {
+      const y = yAt(d.stress_avg);
+      const r = svgEl("rect", {
+        x: cx - bw - 1.5,
+        y,
+        width: bw,
+        height: m.t + ih - y,
+        rx: 2,
+        fill: "var(--teal)",
+        opacity: d.stress_valid_hours && d.stress_valid_hours < 16 ? "0.42" : "0.9",
+        class: "svg-bar-anim",
+        delayMs: i * 35,
+      });
+      r.addEventListener("click", () => setSelectedDay(d.date));
+      bindHoverTooltip(r, () => `${d.date}\nEstrés*: ${d.stress_avg}\nHoras válidas: ${d.stress_valid_hours ?? "?"}/24 h`);
+      svg.append(r);
+    }
+    if (d.pai_daily) {
+      const y = yAt(d.pai_daily);
+      const r = svgEl("rect", {
+        x: cx + 1.5,
+        y,
+        width: bw,
+        height: m.t + ih - y,
+        rx: 2,
+        fill: "var(--amber)",
+        class: "svg-bar-anim",
+        delayMs: i * 35 + 55,
+      });
+      r.addEventListener("click", () => setSelectedDay(d.date));
+      bindHoverTooltip(r, () => `${d.date}\nPAI ganado*: +${d.pai_daily}`);
+      svg.append(r);
+    }
+  });
+
+  box.replaceChildren(svg);
+  note.textContent = `Barras semitransparentes = <16 h válidas (sesgo MNAR). PAI 7d acumulado: ${data.device?.pai_total ?? "—"}*.`;
+}
+
+// -------------------- Entrenamientos: Navegador + Curva ~1 Hz + Banister --------------------
+
+function getAlgoActivityMap() {
+  const loadAlgo = state.overview?.algorithm_audit?.algorithms?.find((a) => a.id === "load");
+  const map = new Map();
+  for (const item of loadAlgo?.activities || []) map.set(item.id, item);
+  return map;
+}
+
+function renderWorkoutsSection(data) {
+  const tbody = document.getElementById("workouts-tbody");
+  const sel = document.getElementById("activity-select");
+  const prevBtn = document.getElementById("btn-act-prev");
+  const nextBtn = document.getElementById("btn-act-next");
+  const acts = data.activities || [];
+  const algoMap = getAlgoActivityMap();
+
+  if (!acts.length) {
+    sel.replaceChildren();
+    tbody.replaceChildren(el("tr", {}, [el("td", { colspan: 6, text: "Sin entrenamientos registrados." })]));
+    return;
+  }
+
+  if (!state.selectedActivityId || !acts.some((a) => a.id === state.selectedActivityId)) {
+    state.selectedActivityId = acts[0].id;
+  }
+
+  sel.replaceChildren(
+    ...acts.map((a) =>
+      el("option", {
+        value: a.id,
+        text: `${a.date} ${a.time_hhmm} · ${a.name}`,
+        selected: a.id === state.selectedActivityId ? "selected" : null,
+      })
+    )
+  );
+  sel.value = state.selectedActivityId;
+
+  // acts[0] es el mas reciente, acts[last] es el mas antiguo
+  const idx = acts.findIndex((a) => a.id === state.selectedActivityId);
+  nextBtn.disabled = idx <= 0;
+  prevBtn.disabled = idx < 0 || idx >= acts.length - 1;
+
+  tbody.replaceChildren(
+    ...acts.map((a) => {
+      const selected = a.id === state.selectedActivityId;
+      const cmp = algoMap.get(a.id);
+      const trimpVal = cmp ? (state.banisterCoef === "f" ? cmp.banister_real_f : cmp.banister_real_m) : a.load;
+      const btn = el("button", {
+        type: "button",
+        class: "row-btn",
+        text: `${a.name}`,
+        title: a.name,
+        "aria-pressed": selected ? "true" : "false",
+        onclick: () => selectActivity(a.id),
+      });
+      return el("tr", { class: selected ? "is-selected" : null }, [
+        el("th", { scope: "row", text: `${fmtShortDate(a.date)} ${a.time_hhmm}` }),
+        el("td", {}, [btn]),
+        el("td", { text: fmtSec(a.duration_s) }),
+        el("td", { text: a.distance_m >= 50 ? `${(a.distance_m / 1000).toFixed(2)} km` : "—" }),
+        el("td", { text: `${a.hr_avg ?? "—"} / ${a.hr_max ?? "—"}` }),
+        el("td", { text: `${trimpVal}` }),
+      ]);
+    })
+  );
+}
+
+async function selectActivity(activityId) {
+  state.selectedActivityId = activityId;
+  if (state.overview) renderWorkoutsSection(state.overview);
+  try {
+    const resp = await fetch(`/api/activity/${encodeURIComponent(activityId)}`, { cache: "no-store" });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    state.selectedActivityDetail = await resp.json();
+    renderActivityInspector(state.selectedActivityDetail);
+  } catch (err) {
+    emptyChart(document.getElementById("chart-activity"), `No se pudo cargar la sesión (${err.message}).`);
+  }
+}
+
+function renderActivityInspector(act) {
+  const title = document.getElementById("act-detail-title");
+  const sub = document.getElementById("act-detail-sub");
+  const metrics = document.getElementById("act-detail-metrics");
+  const box = document.getElementById("chart-activity");
+  const buckets = document.getElementById("act-detail-buckets");
+
+  if (!act) {
+    emptyChart(box, "Selecciona una sesión.");
+    return;
+  }
+
+  const cmp = getAlgoActivityMap().get(act.id);
+  title.textContent = `${act.name} (${act.type})`;
+  const defaultSub = `${act.start_local.replace("T", " ")} · ${fmtSec(act.duration_s)}${
+    act.distance_m >= 50 ? ` · ${(act.distance_m / 1000).toFixed(2)} km (${fmtPace(act.pace_s_km)})` : ""
+  }`;
+  sub.textContent = defaultSub;
+
+  const driftTxt = act.drift
+    ? `${act.drift.first_half_hr} → ${act.drift.second_half_hr} bpm (${act.drift.delta_hr >= 0 ? "+" : ""}${act.drift.delta_hr})`
+    : "—";
+  const banVal = cmp ? (state.banisterCoef === "f" ? cmp.banister_real_f : cmp.banister_real_m) : null;
+
+  metrics.replaceChildren(
+    el("span", {}, [el("strong", { text: "FC med/máx: " }), `${act.hr_avg ?? "—"} / ${act.hr_max ?? "—"} bpm`]),
+    el("span", {}, [el("strong", { text: "Deriva: " }), driftTxt]),
+    banVal !== null
+      ? el("span", {}, [
+          el("strong", { text: "Banister cal.: " }),
+          `${banVal} (reloj ${cmp.watch_bias_pct}%)`,
+        ])
+      : null,
+    cmp?.pahr ? el("span", {}, [el("strong", { text: "Pa:Hr: " }), `+${cmp.pahr.pahr_pct} %`]) : null,
+    el("span", {}, [el("strong", { text: "Calorías: " }), `${act.calories ?? "—"} kcal`])
+  );
+
+  const pts = (act.points || []).filter((p) => p.hr !== null);
+  if (pts.length < 2) {
+    emptyChart(box, "Esta actividad no tiene serie de pulso guardada.");
+    buckets.replaceChildren();
+    return;
+  }
+
+  const W = 580;
+  const H = 235;
+  const m = { t: 18, r: 42, b: 30, l: 42 };
+  const iw = W - m.l - m.r;
+  const ih = H - m.t - m.b;
+
+  const tMax = Math.max(pts[pts.length - 1].t, 1);
+  const hrVals = pts.map((p) => p.hr);
+  const yMin = Math.max(50, Math.floor(Math.min(...hrVals) - 8));
+  const yMax = Math.ceil(Math.max(...hrVals, act.hr_max || 0) + 6);
+  const xAt = (t) => m.l + (t / tMax) * iw;
+  const yAt = (v) => m.t + ih - ((v - yMin) / Math.max(1, yMax - yMin)) * ih;
+
+  const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, class: "chart-svg", role: "img", "aria-label": `Curva de FC de ${act.name}` });
+
+  for (let k = 0; k <= 4; k++) {
+    const y = m.t + (k / 4) * ih;
+    svg.append(
+      svgEl("line", { x1: m.l, y1: y, x2: W - m.r, y2: y, class: "chart-grid-line" }),
+      svgEl("text", { x: m.l - 6, y: y + 4, "text-anchor": "end", class: "chart-axis-text" }, [
+        document.createTextNode(`${Math.round(yMax - (k / 4) * (yMax - yMin))}`),
+      ])
+    );
+  }
+
+  const cadPts = pts.filter((p) => p.cad_spm !== null && p.cad_spm > 0);
+  if (state.showCadence && cadPts.length >= 2) {
+    const cMax = Math.max(180, Math.ceil(Math.max(...cadPts.map((p) => p.cad_spm))));
+    const yCad = (v) => m.t + ih - (v / cMax) * ih;
+    svg.append(
+      svgEl("path", {
+        d: smoothPath(cadPts.map((p) => ({ x: xAt(p.t), y: yCad(p.cad_spm) })), 0.16),
+        fill: "none",
+        stroke: "var(--teal)",
+        "stroke-width": "1.5",
+        opacity: "0.55",
+      }),
+      svgEl("text", { x: W - m.r + 6, y: m.t + 6, "text-anchor": "start", class: "chart-axis-text" }, [
+        document.createTextNode(`${cMax} spm`),
+      ])
+    );
+  }
+
+  const hrCoords = pts.map((p) => ({ x: xAt(p.t), y: yAt(p.hr) }));
+  const dPath = smoothPath(hrCoords, 0.18);
+  const areaD = `${dPath} L ${hrCoords[hrCoords.length - 1].x.toFixed(1)} ${(m.t + ih).toFixed(1)} L ${hrCoords[0].x.toFixed(1)} ${(m.t + ih).toFixed(1)} Z`;
+  const hrLine = svgEl("path", { d: dPath, fill: "none", stroke: "var(--coral)", "stroke-width": "2.3" });
+  const pulseSweep = svgEl("path", { d: dPath, stroke: "#ffffff", "stroke-width": "2.4", opacity: "0.72", class: "svg-pulse-sweep" });
+  svg.append(svgEl("path", { d: areaD, fill: "var(--coral)", opacity: "0.14" }), hrLine, pulseSweep);
+  animateSvgPath(hrLine, 680);
+
+  for (let k = 0; k <= 4; k++) {
+    const t = Math.round((k / 4) * tMax);
+    svg.append(
+      svgEl("text", { x: xAt(t), y: H - 8, "text-anchor": "middle", class: "chart-axis-text" }, [
+        document.createTextNode(`${Math.round(t / 60)}m`),
+      ])
+    );
+  }
+
+  attachScrubber(
+    svg,
+    { l: m.l, t: m.t, iw, ih },
+    pts,
+    (p) => xAt(p.t),
+    (p) => yAt(p.hr),
+    "var(--coral)",
+    (p, cx, cy) => {
+      sub.textContent = `Min ${fmtSec(p.t)} → FC ${p.hr} bpm${p.cad_spm ? ` · ${p.cad_spm} spm` : ""}${p.vel ? ` · ${p.vel} m/s` : ""}`;
+      showTooltip(
+        `Min ${fmtSec(p.t)}\nFC: ${p.hr} bpm (pico ${p.hr_max ?? p.hr})${p.cad_spm ? `\nCadencia: ${p.cad_spm} spm` : ""}${
+          p.vel ? `\nVelocidad: ${p.vel} m/s` : ""
+        }`,
+        cx,
+        cy
+      );
+    },
+    () => {
+      sub.textContent = defaultSub;
+    }
+  );
+
+  box.replaceChildren(svg);
+  buckets.replaceChildren(
+    ...(act.hr_buckets || []).map((b) =>
+      el("div", { class: "bucket-pill" }, [
+        el("span", { class: "muted", text: `${b.label} bpm` }),
+        el("strong", { text: `${b.pct} %` }),
+        el("span", { class: "muted", text: fmtSec(b.seconds) }),
+      ])
+    )
+  );
+}
+
+// -------------------- Curva subjetiva del Diario + Formulario --------------------
+
+function renderJournalCurve(data) {
+  const box = document.getElementById("chart-journal");
+  const rows = (data.daily_series || []).filter(
+    (d) => d.journal && (d.journal.morning_feel !== null || d.journal.rpe !== null)
+  );
+  if (!rows.length) {
+    emptyChart(
+      box,
+      "Aún no hay entradas en el diario. Guarda tu sensación al despertar (1–10) o RPE abajo para ver la curva subjetiva aquí."
+    );
+    return;
+  }
+
+  const W = 520;
+  const H = 148;
+  const m = { t: 14, r: 16, b: 26, l: 34 };
+  const iw = W - m.l - m.r;
+  const ih = H - m.t - m.b;
+  const n = rows.length;
+  const xAt = (i) => m.l + (n === 1 ? iw / 2 : (i / (n - 1)) * iw);
+  const yAt = (v) => m.t + ih - ((v - 1) / 9) * ih;
+
+  const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, class: "chart-svg", role: "img", "aria-label": "Curva subjetiva del diario" });
+
+  for (const tick of [10, 7, 4, 1]) {
+    const y = yAt(tick);
+    svg.append(
+      svgEl("line", { x1: m.l, y1: y, x2: W - m.r, y2: y, class: "chart-grid-line" }),
+      svgEl("text", { x: m.l - 6, y: y + 4, "text-anchor": "end", class: "chart-axis-text" }, [
+        document.createTextNode(`${tick}`),
+      ])
+    );
+  }
+
+  const feelCoords = rows.map((d, i) => (d.journal.morning_feel ? { x: xAt(i), y: yAt(d.journal.morning_feel) } : null)).filter(Boolean);
+  const rpeCoords = rows.map((d, i) => (d.journal.rpe ? { x: xAt(i), y: yAt(d.journal.rpe) } : null)).filter(Boolean);
+  if (feelCoords.length >= 2) {
+    const p = svgEl("path", { d: smoothPath(feelCoords), fill: "none", stroke: "var(--emerald)", "stroke-width": "2.3" });
+    svg.append(p);
+    animateSvgPath(p, 520);
+  }
+  if (rpeCoords.length >= 2) {
+    const p = svgEl("path", { d: smoothPath(rpeCoords), fill: "none", stroke: "var(--coral)", "stroke-width": "2.1", "stroke-dasharray": "4 3" });
+    svg.append(p);
+  }
+
+  rows.forEach((d, i) => {
+    const cx = xAt(i);
+    svg.append(
+      svgEl("text", { x: cx, y: H - 6, "text-anchor": "middle", class: "chart-axis-text" }, [
+        document.createTextNode(fmtShortDate(d.date)),
+      ])
+    );
+    if (d.journal.morning_feel) {
+      const c = svgEl("circle", { cx, cy: yAt(d.journal.morning_feel), r: 4.5, fill: "var(--emerald)", class: "svg-dot-anim" });
+      c.addEventListener("click", () => setSelectedDay(d.date));
+      bindHoverTooltip(c, () => `${d.date}\nÁnimo despertar: ${d.journal.morning_feel}/10\nRPE: ${d.journal.rpe ?? "—"}/10\n${d.journal.preworkout || ""}`);
+      svg.append(c);
+    }
+    if (d.journal.rpe) {
+      const c = svgEl("circle", { cx, cy: yAt(d.journal.rpe), r: 4.1, fill: "var(--coral)", class: "svg-dot-anim" });
+      c.addEventListener("click", () => setSelectedDay(d.date));
+      bindHoverTooltip(c, () => `${d.date}\nRPE entreno: ${d.journal.rpe}/10\nÁnimo: ${d.journal.morning_feel ?? "—"}/10`);
+      svg.append(c);
+    }
+  });
+
+  box.replaceChildren(svg);
+}
+
+function populateJournalForm(dateStr) {
+  const form = document.getElementById("journal-form");
+  if (!form) return;
+  const entry = state.overview?.journal?.[dateStr] || null;
+  form.elements.date.value = dateStr;
+  form.elements.preworkout.value = entry?.preworkout || "";
+  form.elements.preworkout_time.value = entry?.preworkout_time || "";
+  form.elements.morning_feel.value = entry?.morning_feel ?? "";
+  form.elements.rpe.value = entry?.rpe ?? "";
+  form.elements.notes.value = entry?.notes || "";
+  const st = document.getElementById("journal-status");
+  if (st) {
+    st.textContent = entry ? `Registro cargado (${dateStr})` : "";
+    st.classList.remove("is-error");
+  }
+}
+
+function initJournalForm() {
+  const form = document.getElementById("journal-form");
+  const statusEl = document.getElementById("journal-status");
+  const saveBtn = document.getElementById("btn-save-journal");
+  initAccessibleFormValidation(form);
+
+  form.elements.date.addEventListener("change", () => {
+    if (form.elements.date.value) setSelectedDay(form.elements.date.value);
+  });
+
+  form.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    if (!form.reportValidity()) {
+      form.querySelector(":invalid")?.focus();
+      return;
+    }
+
+    saveBtn.disabled = true;
+    statusEl.textContent = "Guardando…";
+    statusEl.classList.remove("is-error");
+
+    const payload = {
+      date: form.elements.date.value,
+      preworkout: form.elements.preworkout.value.trim(),
+      preworkout_time: form.elements.preworkout_time.value.trim(),
+      morning_feel: form.elements.morning_feel.value === "" ? null : Number(form.elements.morning_feel.value),
+      rpe: form.elements.rpe.value === "" ? null : Number(form.elements.rpe.value),
+      notes: form.elements.notes.value.trim(),
+    };
+
+    try {
+      const resp = await fetch("/api/journal", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": CSRF_TOKEN },
+        body: JSON.stringify(payload),
+      });
+      const res = await resp.json();
+      if (!resp.ok || !res.ok) throw new Error(res.error || `HTTP ${resp.status}`);
+      statusEl.textContent = `Guardado (${res.date})`;
+      showToast(`Diario actualizado para ${res.date}.`);
+      await loadOverview(false);
+    } catch (err) {
+      statusEl.textContent = `Error: ${err.message}`;
+      statusEl.classList.add("is-error");
+    } finally {
+      saveBtn.disabled = false;
+    }
+  });
+}
+
+// -------------------- Tabla completa día a día --------------------
+
+function renderDailyTable(data) {
+  const tbody = document.getElementById("daily-tbody");
+  const rows = [...(data.daily_series || [])].reverse();
+  if (!rows.length) {
+    tbody.replaceChildren(el("tr", {}, [el("td", { colspan: 11, text: "Sin registros." })]));
+    return;
+  }
+
+  tbody.replaceChildren(
+    ...rows.map((d) => {
+      const selected = d.date === state.selectedDay;
+      const sp = d.spo2_sleep;
+      const spTxt = sp ? `${sp.min}% (${sp.lt90 > 0 ? `${sp.lt90}<90` : "ok"})` : "—";
+      const j = d.journal;
+      const jParts = [];
+      if (j?.morning_feel) jParts.push(`Ánimo ${j.morning_feel}/10`);
+      if (j?.rpe) jParts.push(`RPE ${j.rpe}/10`);
+      if (j?.preworkout) jParts.push(`${j.preworkout}${j.preworkout_time ? ` (${j.preworkout_time})` : ""}`);
+      if (j?.notes) jParts.push(j.notes);
+
+      const dateBtn = el("button", {
+        type: "button",
+        class: "row-btn",
+        text: d.date,
+        title: "Inspeccionar este día en todo el panel",
+        onclick: () => setSelectedDay(d.date),
+      });
+
+      return el("tr", { class: selected ? "is-selected" : null }, [
+        el("th", { scope: "row" }, [dateBtn]),
+        el("td", { text: d.sleep_net_min ? fmtMin(d.sleep_net_min) : "—" }),
+        el("td", { text: d.sleep_score !== null ? `${d.sleep_score}` : "—" }),
+        el("td", { text: d.rhr !== null ? `${d.rhr}` : "—" }),
+        el("td", { text: d.hrv_rmssd !== null ? `${d.hrv_rmssd}` : "—" }),
+        el("td", { text: spTxt }),
+        el("td", { text: d.stress_avg !== null ? `${d.stress_avg} (${d.stress_valid_hours ?? "?"}h)` : "—" }),
+        el("td", { text: d.training_load > 0 ? `${d.training_load}` : "0" }),
+        el("td", { text: d.steps !== null ? d.steps.toLocaleString("es-CO") : "—" }),
+      ]);
+    })
+  );
+}
+
+// -------------------- Paquete Markdown sin GPS para auditoría externa --------------------
+
+async function exportAgentBrief(btn) {
+  if (btn) btn.disabled = true;
+  try {
+    const resp = await fetch("/api/agent-brief", {
+      method: "POST",
+      headers: { "X-CSRF-Token": CSRF_TOKEN },
+    });
+    const res = await resp.json();
+    if (!resp.ok || !res.ok) throw new Error(res.error || `HTTP ${resp.status}`);
+    let copied = false;
+    if (navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(res.markdown);
+        copied = true;
+      } catch (_err) {
+        copied = false;
+      }
+    }
+    showToast(
+      copied
+        ? "Paquete biométrico sin GPS copiado al portapapeles y guardado en data/latest_brief.md."
+        : "Paquete biométrico sin GPS guardado en data/latest_brief.md.",
+      5500
+    );
+  } catch (err) {
+    showToast(`No se pudo generar el paquete: ${err.message}`, 5000);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+// -------------------- Carga principal + SSE en vivo --------------------
+
+async function loadOverview(isAutoUpdate = false) {
+  try {
+    const resp = await fetch("/api/overview", { cache: "no-store" });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const data = await resp.json();
+    const firstLoad = state.overview === null;
+    state.overview = data;
+
+    if (!state.selectedDay && data.daily_series?.length) {
+      state.selectedDay = data.daily_series[data.daily_series.length - 1].date;
+    }
+
+    renderSyncStrip(data);
+    renderDayNavigator(data);
+    renderExecutiveVerdict(data);
+    renderKpis(data);
+    renderCrossAnalysis(data);
+    renderSleepDeepSection(data);
+    renderDayHrChart(data);
+    renderSleepChart(data);
+    renderSpo2Chart(data);
+    renderWorkoutsCross(data);
+    renderWorkoutsSection(data);
+    renderAlgorithmLab(data);
+    renderRecoveryChart(data);
+    renderStressPaiChart(data);
+    renderContrastSection(data);
+    renderJournalCurve(data);
+    renderDailyTable(data);
+
+    if (firstLoad) {
+      populateJournalForm(state.selectedDay || data.today);
+      if (state.selectedActivityId) await selectActivity(state.selectedActivityId);
+    } else if (state.selectedActivityId) {
+      await selectActivity(state.selectedActivityId);
+    }
+
+    if (isAutoUpdate) {
+      showToast("Nuevos datos biométricos o auditoría detectados y actualizados en vivo.");
+    }
+  } catch (err) {
+    showToast(`No se pudieron cargar los datos: ${err.message}`);
+  }
+}
+
+function initLiveEvents() {
+  const pill = document.getElementById("live-pill");
+  const text = document.getElementById("live-pill-text");
+  const es = new EventSource("/api/events");
+
+  es.addEventListener("ready", () => {
+    pill.className = "pill pill-live";
+    text.textContent = "En vivo";
+  });
+
+  es.addEventListener("update", () => {
+    pill.className = "pill pill-live";
+    text.textContent = "En vivo";
+    loadOverview(true);
+  });
+
+  es.addEventListener("error", () => {
+    pill.className = "pill pill-warn";
+    text.textContent = "Reconectando…";
+  });
+}
+
+function initControls() {
+  // Navegación global de días
+  document.getElementById("global-day-select")?.addEventListener("change", (ev) => {
+    setSelectedDay(ev.target.value);
+  });
+
+  document.getElementById("btn-day-prev")?.addEventListener("click", () => {
+    const series = state.overview?.daily_series || [];
+    const idx = series.findIndex((d) => d.date === state.selectedDay);
+    if (idx > 0) setSelectedDay(series[idx - 1].date);
+  });
+
+  document.getElementById("btn-day-next")?.addEventListener("click", () => {
+    const series = state.overview?.daily_series || [];
+    const idx = series.findIndex((d) => d.date === state.selectedDay);
+    if (idx >= 0 && idx < series.length - 1) setSelectedDay(series[idx + 1].date);
+  });
+
+  // Navegación de ejercicios
+  document.getElementById("activity-select")?.addEventListener("change", (ev) => {
+    selectActivity(ev.target.value);
+  });
+
+  document.getElementById("btn-act-prev")?.addEventListener("click", () => {
+    const acts = state.overview?.activities || [];
+    const idx = acts.findIndex((a) => a.id === state.selectedActivityId);
+    if (idx >= 0 && idx < acts.length - 1) selectActivity(acts[idx + 1].id);
+  });
+
+  document.getElementById("btn-act-next")?.addEventListener("click", () => {
+    const acts = state.overview?.activities || [];
+    const idx = acts.findIndex((a) => a.id === state.selectedActivityId);
+    if (idx > 0) selectActivity(acts[idx - 1].id);
+  });
+
+  document.getElementById("toggle-act-cadence")?.addEventListener("change", (ev) => {
+    state.showCadence = ev.target.checked;
+    if (state.selectedActivityDetail) renderActivityInspector(state.selectedActivityDetail);
+  });
+
+  // Calibración Banister en el Laboratorio de Algoritmos
+  document.getElementById("banister-coef-select")?.addEventListener("change", (ev) => {
+    state.banisterCoef = ev.target.value === "f" ? "f" : "m";
+    if (state.overview) {
+      renderAlgorithmLab(state.overview);
+      renderWorkoutsSection(state.overview);
+      if (state.selectedActivityDetail) renderActivityInspector(state.selectedActivityDetail);
+    }
+  });
+
+  document.getElementById("toggle-compare-watch-cfg")?.addEventListener("change", (ev) => {
+    state.compareWatchCfg = ev.target.checked;
+    if (state.overview) renderAlgorithmLab(state.overview);
+  });
+
+  // Capas de la gráfica nocturna multimodal (Fases / Pulso / SpO2)
+  document.getElementById("toggle-night-stages")?.addEventListener("change", (ev) => {
+    state.nightShowStages = ev.target.checked;
+    if (state.overview) renderSleepDeepSection(state.overview);
+  });
+  document.getElementById("toggle-night-hr")?.addEventListener("change", (ev) => {
+    state.nightShowHr = ev.target.checked;
+    if (state.overview) renderSleepDeepSection(state.overview);
+  });
+  document.getElementById("toggle-night-spo2")?.addEventListener("change", (ev) => {
+    state.nightShowSpo2 = ev.target.checked;
+    if (state.overview) renderSleepDeepSection(state.overview);
+  });
+
+  // Exportar paquete Markdown sin GPS
+  const briefBtn = document.getElementById("btn-agent-brief");
+  briefBtn?.addEventListener("click", () => exportAgentBrief(briefBtn));
+
+  // Refrescar Intervals.icu
+  const syncBtn = document.getElementById("btn-sync-intervals");
+  syncBtn?.addEventListener("click", async () => {
+    syncBtn.disabled = true;
+    const orig = syncBtn.textContent;
+    syncBtn.textContent = "Sincronizando…";
+    try {
+      const resp = await fetch("/api/sync-intervals", {
+        method: "POST",
+        headers: { "X-CSRF-Token": CSRF_TOKEN },
+      });
+      const res = await resp.json();
+      if (!resp.ok || !res.ok) throw new Error(res.message || res.error || `HTTP ${resp.status}`);
+      showToast(res.message || "Intervals.icu actualizado.");
+      await loadOverview(false);
+    } catch (err) {
+      showToast(`Error Intervals.icu: ${err.message}`, 6000);
+    } finally {
+      syncBtn.disabled = false;
+      syncBtn.textContent = orig;
+    }
+  });
+}
+
+// Arranque
+initThemeAndMotion();
+initMainTabs();
+initControls();
+initJournalForm();
+loadOverview(false);
+initLiveEvents();

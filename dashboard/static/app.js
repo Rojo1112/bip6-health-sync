@@ -493,10 +493,10 @@ function renderDayNavigator(data) {
 
   sel.replaceChildren(
     ...[...series].reverse().map((d) => {
-      const tag = d.has_watch_snapshot ? "BioSync + Intervals" : d.sleep_net_min ? "Intervals" : "Parcial";
+      const tag = d.has_watch_snapshot ? "BioSync" : d.sleep_net_min ? "Intervals" : "Parcial";
       return el("option", {
         value: d.date,
-        text: `${d.date} · ${tag}`,
+        text: `${fmtShortDate(d.date)} · ${tag}`,
         selected: d.date === state.selectedDay ? "selected" : null,
       });
     })
@@ -508,15 +508,17 @@ function renderDayNavigator(data) {
   nextBtn.disabled = idx < 0 || idx >= series.length - 1;
 
   const row = series[idx];
-  if (row?.has_watch_snapshot) {
-    badge.textContent = row.hr_aligned ? "BioSync 1:1 + Fases + SpO₂" : "BioSync (Fases + SpO₂)";
-    badge.className = "badge badge-ok";
-  } else if (row?.sleep_net_min) {
-    badge.textContent = "Solo resumen Intervals.icu";
-    badge.className = "badge badge-info";
-  } else {
-    badge.textContent = "Día sin sueño nocturno";
-    badge.className = "badge badge-warn";
+  if (badge) {
+    if (row?.has_watch_snapshot) {
+      badge.textContent = row.hr_aligned ? `${row.date} · BioSync 1:1` : `${row.date} · BioSync`;
+      badge.className = "obs-chip obs-chip-ok";
+    } else if (row?.sleep_net_min) {
+      badge.textContent = `${row.date} · Intervals`;
+      badge.className = "obs-chip obs-chip-muted";
+    } else {
+      badge.textContent = `${row?.date || "—"} · Parcial`;
+      badge.className = "obs-chip obs-chip-warn";
+    }
   }
 
   // Monitor cardíaco animado al ritmo real medido
@@ -527,14 +529,20 @@ function renderDayNavigator(data) {
   const period = Math.max(0.38, Math.min(1.5, 60 / Math.max(40, bpm)));
   document.documentElement.style.setProperty("--hb-period", `${period.toFixed(2)}s`);
 
-  document.getElementById("live-hr-bpm").textContent = `${bpm} bpm`;
-  document.getElementById("live-hr-caption").textContent =
-    state.selectedDay === data.today
-      ? `Último reloj · rHR ${row?.rhr ?? dev.hr_resting ?? "—"}`
-      : `Pulso medio sueño ${fmtShortDate(state.selectedDay)} · rHR ${row?.rhr ?? "—"}`;
+  const topHr = document.getElementById("topbar-hr-bpm");
+  if (topHr) topHr.textContent = `${bpm}`;
+  const liveHr = document.getElementById("live-hr-bpm");
+  if (liveHr) liveHr.textContent = `${bpm}`;
+  const liveCap = document.getElementById("live-hr-caption");
+  if (liveCap) {
+    liveCap.textContent =
+      state.selectedDay === data.today
+        ? `Último reloj · rHR ${row?.rhr ?? dev.hr_resting ?? "—"} bpm`
+        : `Pulso medio sueño ${fmtShortDate(state.selectedDay)} · rHR ${row?.rhr ?? "—"}`;
+  }
 }
 
-// -------------------- Estado de sync, KPIs y Contraste --------------------
+// -------------------- Estado técnico discreto y Pilares Performance Obsidian --------------------
 
 function renderSyncStrip(data) {
   const meta = document.getElementById("sync-meta");
@@ -542,60 +550,61 @@ function renderSyncStrip(data) {
   const s = data.sync_status;
   const dev = data.device;
 
-  document.getElementById("device-name").textContent =
-    dev.app_version ? `${dev.name} · BioSync v${dev.app_version}` : dev.name;
+  const devNode = document.getElementById("device-name");
+  if (devNode) devNode.textContent = dev.app_version ? `Bip 6 · v${dev.app_version}` : "Bip 6";
 
   const watchAgo =
     s.hours_since_watch !== null
-      ? `${fmtClockFromIso(s.watch_received_at)} (hace ${s.hours_since_watch.toFixed(1)} h)`
-      : "Sin envíos";
+      ? `${fmtClockFromIso(s.watch_received_at)} (${s.hours_since_watch.toFixed(1)}h)`
+      : "sin envíos";
   const ivAgo =
     s.hours_since_intervals !== null
-      ? `${fmtClockFromIso(s.intervals_fetched_at)} (hace ${s.hours_since_intervals.toFixed(1)} h)`
-      : "Sin datos";
+      ? `${fmtClockFromIso(s.intervals_fetched_at)} (${s.hours_since_intervals.toFixed(1)}h)`
+      : "sin datos";
 
   meta.replaceChildren(
-    el("span", { class: "sync-meta-item" }, [el("strong", { text: "BioSync reloj:" }), watchAgo]),
-    el("span", { class: "sync-meta-item" }, [el("strong", { text: "Intervals.icu:" }), ivAgo]),
-    el("span", { class: "sync-meta-item" }, [
-      el("strong", { text: "Cobertura:" }),
-      `${s.wellness_days_count} d wellness · ${s.watch_snapshots_count} snapshots · ${s.activities_count} entrenos (${s.streams_count} series)`,
-    ])
+    el("span", { text: `BioSync ${watchAgo}` }),
+    el("span", { text: `Intervals ${ivAgo}` }),
+    el("span", { text: `${s.wellness_days_count}d · ${s.watch_snapshots_count} snaps · ${s.activities_count} entrenos · 0 GPS` })
   );
 
   if (!s.alerts.length) {
-    alertsBox.replaceChildren(
-      el("div", { class: "alert-box ok" }, [
-        el("span", { class: "alert-tag", text: "OK" }),
-        el("span", { text: "Sincronización al día: BioSync dentro de 24 h y HRV de hoy disponible." }),
-      ])
-    );
+    alertsBox.replaceChildren();
     return;
   }
 
   alertsBox.replaceChildren(
     ...s.alerts.map((a) =>
-      el("div", { class: `alert-box ${a.level === "warn" ? "warn" : "info"}` }, [
-        el("span", { class: "alert-tag", text: a.level === "warn" ? "Aviso" : "Nota" }),
-        el("span", { text: a.text }),
-      ])
+      el("span", { class: `obs-alert-pill ${a.level === "warn" ? "warn" : ""}`, text: a.text })
     )
   );
 }
 
-function makeKpiCard(label, badgeText, badgeClass, value, detail) {
-  return el("article", { class: "card kpi-card" }, [
-    el("div", { class: "kpi-label" }, [
-      el("span", { text: label }),
-      badgeText ? el("span", { class: `badge ${badgeClass}`, text: badgeText }) : null,
-    ]),
-    el("div", { class: "kpi-value", text: value }),
-    el("div", { class: "kpi-detail", text: detail }),
+function buildMiniSparkSvg(values, colorVar) {
+  if (!values.length) {
+    return el("span", { class: "obs-muted", text: "Sin serie para este día" });
+  }
+  const W = 200;
+  const H = 44;
+  const minV = Math.min(...values) - 3;
+  const maxV = Math.max(...values) + 3;
+  const step = values.length > 1 ? W / (values.length - 1) : W;
+  const coords = values.map((v, i) => ({
+    x: i * step,
+    y: H - 5 - ((v - minV) / Math.max(1, maxV - minV)) * (H - 10),
+  }));
+  const d = smoothPath(coords, 0.22);
+  const last = coords[coords.length - 1];
+  const area = `${d} L ${last.x.toFixed(1)} ${H} L 0 ${H} Z`;
+  const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, class: "obs-spark-svg", "aria-hidden": "true" }, [
+    svgEl("path", { d: area, fill: colorVar, "fill-opacity": "0.14" }),
+    svgEl("path", { d, fill: "none", stroke: colorVar, "stroke-width": "2.2", "stroke-linecap": "round" }),
+    svgEl("circle", { cx: last.x.toFixed(1), cy: last.y.toFixed(1), r: 3.4, fill: colorVar }),
   ]);
+  return svg;
 }
 
 function renderKpis(data) {
-  const grid = document.getElementById("kpi-grid");
   const series = data.daily_series || [];
   const r7 = data.rolling_7d || {};
   const dev = data.device || {};
@@ -605,72 +614,147 @@ function renderKpis(data) {
   const idx = series.findIndex((d) => d.date === row.date);
   const prevWithRhr = [...series.slice(0, idx)].reverse().find((d) => d.rhr !== null);
 
-  document.getElementById("kpi-date-label").textContent =
-    `Día seleccionado: ${row.date}${row.date === data.today ? " (hoy)" : ""} · Corte: ${fmtClockFromIso(data.generated_at)}`;
+  const kpiDateLbl = document.getElementById("kpi-date-label");
+  if (kpiDateLbl) {
+    kpiDateLbl.textContent = `Seleccionado: ${row.date}${row.date === data.today ? " (hoy)" : ""}`;
+  }
 
-  const sleepBadge = row.sleep_score ? `Pts ${row.sleep_score}*` : row.sleep_net_min ? "Medido" : "Sin dato";
-  const sleepBadgeCls = !row.sleep_net_min
-    ? "badge-warn"
-    : row.sleep_net_min >= 420
-    ? "badge-ok"
-    : row.sleep_net_min >= 360
-    ? "badge-warn"
-    : "badge-alert";
-  const sleepDet = row.sleep_net_min
-    ? `${row.sleep_start ? `${row.sleep_start}–${row.sleep_end} · ` : ""}Media 7d: ${fmtMin(r7.sleep_avg_min)}`
-    : "Sin registro nocturno en este día";
-
+  // Pilar 1: FC Reposo + Sparkline
   const rhrDelta = row.rhr !== null && prevWithRhr ? row.rhr - prevWithRhr.rhr : null;
-  const rhrBadge = rhrDelta !== null ? `${rhrDelta > 0 ? "+" : ""}${rhrDelta} bpm` : row.rhr ? "Medido" : "Sin dato";
-  const rhrBadgeCls =
-    rhrDelta === null ? "badge-info" : rhrDelta <= 0 ? "badge-ok" : rhrDelta >= 4 ? "badge-warn" : "badge-info";
-  const rhrDet = row.rhr
-    ? `Fuente: ${row.rhr_source === "watch" ? "reloj" : "Intervals"} · Media 7d: ${r7.rhr_avg ?? "—"} bpm`
-    : "Sin dato de FC reposo";
+  const pRhrVal = document.getElementById("p-rhr-val");
+  const pRhrDelta = document.getElementById("p-rhr-delta");
+  const pRhrSpark = document.getElementById("p-rhr-spark");
+  const pRhrMeta = document.getElementById("p-rhr-meta");
 
+  if (pRhrVal) pRhrVal.textContent = row.rhr !== null ? `${row.rhr}` : "—";
+  if (pRhrDelta) {
+    pRhrDelta.textContent = rhrDelta !== null ? `${rhrDelta > 0 ? "+" : ""}${rhrDelta} bpm` : "Medido";
+    pRhrDelta.className = `obs-chip ${
+      rhrDelta === null ? "obs-chip-muted" : rhrDelta <= 0 ? "obs-chip-ok" : rhrDelta >= 3 ? "obs-chip-warn" : "obs-chip-muted"
+    }`;
+  }
+  if (pRhrMeta) {
+    pRhrMeta.textContent = `Media 7d: ${r7.rhr_avg ?? "—"} bpm · Fuente: ${row.rhr_source === "watch" ? "reloj" : "Intervals"}`;
+  }
+  if (pRhrSpark) {
+    const wd = (data.watch_days_detail || {})[row.date];
+    const binned = wd?.hr_audit?.binned_5m || [];
+    let sparkVals = [];
+    if (binned.length >= 6) {
+      const stride = Math.max(1, Math.floor(binned.length / 26));
+      for (let i = 0; i < binned.length; i += stride) sparkVals.push(binned[i].mean);
+    } else {
+      sparkVals = series.map((d) => d.rhr).filter((v) => typeof v === "number");
+    }
+    pRhrSpark.replaceChildren(buildMiniSparkSvg(sparkVals, "var(--coral)"));
+  }
+
+  // Pilar 2: Sueño + Barra de fases + SpO2 + Resp null
+  const pSleepVal = document.getElementById("p-sleep-val");
+  const pSleepEff = document.getElementById("p-sleep-eff");
+  const pSleepBar = document.getElementById("p-sleep-bar");
+  const pSpo2Mini = document.getElementById("p-spo2-mini");
+  const sdNight = (data.sleep_diagnostics?.by_day || {})[row.date];
+
+  if (pSleepVal) pSleepVal.textContent = row.sleep_net_min ? fmtMin(row.sleep_net_min) : "—";
+  if (pSleepEff) {
+    if (sdNight) {
+      pSleepEff.textContent = `${sdNight.efficiency_pct}% ef.`;
+      pSleepEff.className = `obs-chip ${sdNight.efficiency_pct >= 90 ? "obs-chip-ok" : "obs-chip-warn"}`;
+    } else if (row.sleep_score) {
+      pSleepEff.textContent = `Pts ${row.sleep_score}*`;
+      pSleepEff.className = "obs-chip obs-chip-muted";
+    } else {
+      pSleepEff.textContent = "Sin dato";
+      pSleepEff.className = "obs-chip obs-chip-muted";
+    }
+  }
+  if (pSleepBar) {
+    if (row.sleep_net_min && row.deep_min !== null) {
+      const tot = Math.max(1, (row.deep_min || 0) + (row.rem_min || 0) + (row.light_min || 0));
+      const dPct = ((row.deep_min || 0) * 100) / tot;
+      const rPct = ((row.rem_min || 0) * 100) / tot;
+      const lPct = ((row.light_min || 0) * 100) / tot;
+      const sDeep = el("div", { class: "obs-phase-seg", title: `Profundo ${dPct.toFixed(0)}%` });
+      sDeep.style.width = `${dPct.toFixed(1)}%`;
+      sDeep.style.backgroundColor = "var(--indigo)";
+      const sRem = el("div", { class: "obs-phase-seg", title: `REM ${rPct.toFixed(0)}%` });
+      sRem.style.width = `${rPct.toFixed(1)}%`;
+      sRem.style.backgroundColor = "var(--violet)";
+      const sLight = el("div", { class: "obs-phase-seg", title: `Ligero ${lPct.toFixed(0)}%` });
+      sLight.style.width = `${lPct.toFixed(1)}%`;
+      sLight.style.backgroundColor = "var(--sky)";
+      pSleepBar.replaceChildren(sDeep, sRem, sLight);
+    } else {
+      const sPlain = el("div", { class: "obs-phase-seg" });
+      sPlain.style.width = row.sleep_net_min ? `${Math.min(100, (row.sleep_net_min / 480) * 100).toFixed(0)}%` : "0%";
+      sPlain.style.backgroundColor = "var(--slate)";
+      pSleepBar.replaceChildren(sPlain);
+    }
+  }
+  if (pSpo2Mini) {
+    const sp = row.spo2_sleep;
+    pSpo2Mini.textContent = sp
+      ? `SpO₂ ${sp.min}–${sp.max}% (${sp.lt90 === 0 ? "0 <90%" : `${sp.lt90} <90%`})`
+      : `Media 7d: ${fmtMin(r7.sleep_avg_min)}`;
+  }
+
+  // Pilar 3: Pulso Vivo ECG + HRV + Pasos/Batería
+  const pHrvBadge = document.getElementById("p-hrv-badge");
+  const pStepsMini = document.getElementById("p-steps-mini");
   const hrvPendingToday = row.date === data.today && data.sync_status?.today_hrv_pending;
-  const hrvBadge = hrvPendingToday ? "Hoy pendiente" : row.ln_hrv ? `ln ${row.ln_hrv}` : "Sin dato";
-  const hrvBadgeCls = hrvPendingToday ? "badge-warn" : row.hrv_rmssd ? "badge-ok" : "badge-info";
-  const hrvDet = row.hrv_rmssd
-    ? `Media 7d (${r7.hrv_nights}n): ${r7.hrv_avg ?? "—"} ms`
-    : hrvPendingToday
-    ? "Pendiente de subir desde Zepp a Intervals.icu"
-    : "Sin HRV nocturno este día";
+  if (pHrvBadge) {
+    if (row.hrv_rmssd) {
+      pHrvBadge.textContent = `HRV ${row.hrv_rmssd} ms`;
+      pHrvBadge.className = "obs-chip obs-chip-ok";
+    } else if (hrvPendingToday) {
+      pHrvBadge.textContent = "HRV hoy pendiente";
+      pHrvBadge.className = "obs-chip obs-chip-warn";
+    } else {
+      pHrvBadge.textContent = "HRV sin dato";
+      pHrvBadge.className = "obs-chip obs-chip-muted";
+    }
+  }
+  if (pStepsMini) {
+    const stStr = row.steps !== null ? `${row.steps.toLocaleString("es-CO")} pasos` : "— pasos";
+    const batStr = row.date === data.today && dev.battery !== null ? ` · Bat ${dev.battery}%` : "";
+    pStepsMini.textContent = `${stStr}${batStr}`;
+  }
 
-  const sp = row.spo2_sleep;
-  const spBadge = sp ? (sp.lt90 > 0 ? `${sp.lt90} <90%` : "0 <90%") : "Sin BioSync";
-  const spBadgeCls = !sp ? "badge-info" : sp.lt90 > 0 ? "badge-alert" : sp.min >= 94 ? "badge-ok" : "badge-warn";
-  const spVal = sp ? `${sp.min}–${sp.max} %` : "—";
-  const spDet = sp
-    ? `${sp.count} lecturas nocturnas · media ${sp.mean} %`
-    : "Disponible solo en noches con snapshot BioSync";
-
-  const isToday = row.date === data.today;
-  const loadBadge = isToday && dev.recovery_hours ? `Rec. ${dev.recovery_hours} h*` : row.pai_daily !== null ? `PAI +${row.pai_daily}*` : null;
-  const loadCls = row.training_load >= 40 || (isToday && dev.recovery_hours >= 48) ? "badge-warn" : "badge-ok";
-  const loadVal = `Carga ${row.training_load}`;
-  const loadDet = isToday
-    ? `PAI 7d: ${dev.pai_total ?? "—"}* · Carga reloj: ${dev.training_load_watch ?? "—"}* · VO₂Max: ${dev.vo2max || "—"}*`
-    : `Sesiones: ${row.activities_count} · CTL ${row.ctl ?? "—"}* · ATL ${row.atl ?? "—"}*`;
-
-  const stepsVal = row.steps !== null ? `${row.steps.toLocaleString("es-CO")} pasos` : "—";
-  const stepBadge = isToday && dev.battery !== null ? `Bat ${dev.battery} %` : row.stress_avg ? `Estrés ${row.stress_avg}*` : null;
-  const stepCls = isToday && dev.battery !== null && dev.battery <= 20 ? "badge-alert" : "badge-info";
-  const j = row.journal;
-  const stepDet = j
-    ? `Diario: ${j.morning_feel ? `Ánimo ${j.morning_feel}/10` : ""}${j.rpe ? ` · RPE ${j.rpe}/10` : ""}${j.preworkout ? ` · ${j.preworkout}` : ""}`
-    : row.stress_avg
-    ? `Estrés* ${row.stress_avg} (${row.stress_valid_hours ?? "?"} h válidas)`
-    : "Sin registro de diario en esta fecha";
-
-  grid.replaceChildren(
-    makeKpiCard("Sueño neto", sleepBadge, sleepBadgeCls, row.sleep_net_min ? fmtMin(row.sleep_net_min) : "—", sleepDet),
-    makeKpiCard("FC reposo (rHR)", rhrBadge, rhrBadgeCls, row.rhr ? `${row.rhr} bpm` : "—", rhrDet),
-    makeKpiCard("HRV (rMSSD)", hrvBadge, hrvBadgeCls, row.hrv_rmssd ? `${row.hrv_rmssd} ms` : "—", hrvDet),
-    makeKpiCard("SpO₂ nocturno", spBadge, spBadgeCls, spVal, spDet),
-    makeKpiCard("Carga del día", loadBadge, loadCls, loadVal, loadDet),
-    makeKpiCard("Actividad y contexto", stepBadge, stepCls, stepsVal, stepDet)
-  );
+  // Pilar 4: Banner Cruce T-1 · Impacto del último trote
+  const rf = data.cross_analysis?.running_focus;
+  const tKicker = document.getElementById("p-trote-kicker");
+  const tHead = document.getElementById("p-trote-headline");
+  const tSub = document.getElementById("p-trote-sub");
+  const tStats = document.getElementById("p-trote-stats");
+  if (rf && tHead && tStats) {
+    const nn = rf.next_night;
+    if (tKicker) tKicker.textContent = `CRUCE T-1 · ÚLTIMO TROTE (${fmtShortDate(rf.date)})`;
+    tHead.textContent = `${rf.distance_km} km · TRIMP calibrado ${rf.banister_real_m ?? "—"} (reloj ${rf.banister_watch_cfg ?? "—"}, ${rf.watch_bias_pct ?? "—"}%)`;
+    if (tSub) {
+      tSub.textContent = nn
+        ? `Huella noche ${fmtShortDate(nn.date)}: sueño ${fmtMin(nn.sleep_net_min)} · rHR ${nn.rhr ?? "—"} (${nn.rhr_delta > 0 ? "+" : ""}${nn.rhr_delta ?? 0}) · SpO₂ mín ${nn.spo2_min ?? "—"}%`
+        : `${rf.name} · FC ${rf.hr_avg ?? "—"}/${rf.hr_max ?? "—"} bpm`;
+    }
+    tStats.replaceChildren(
+      el("div", { class: "obs-mini-stat" }, [
+        el("span", { text: "Pa:Hr" }),
+        el("strong", { text: rf.pahr_pct !== null ? `${rf.pahr_pct >= 0 ? "+" : ""}${rf.pahr_pct}%` : "—" }),
+      ]),
+      el("div", { class: "obs-mini-stat" }, [
+        el("span", { text: "FC pico" }),
+        el("strong", { text: `${rf.hr_max ?? "—"} bpm` }),
+      ]),
+      el("div", { class: "obs-mini-stat" }, [
+        el("span", { text: "Rec. reloj*" }),
+        el("strong", { text: dev.recovery_hours ? `${dev.recovery_hours} h` : "—" }),
+      ])
+    );
+  } else if (tHead) {
+    tHead.textContent = "Sin sesiones de trote en la ventana actual";
+    if (tSub) tSub.textContent = "Registra un Run o VirtualRun en Intervals.icu para activar el cruce T-1.";
+    if (tStats) tStats.replaceChildren();
+  }
 }
 
 // -------------------- Laboratorio y Auditoría de Algoritmos --------------------
@@ -1090,8 +1174,9 @@ function renderExecutiveVerdict(data) {
   const gaugeBox = document.getElementById("verdict-gauge");
   const stBadge = document.getElementById("verdict-status-badge");
   const stLabel = document.getElementById("verdict-status-label");
-  const cardsBox = document.getElementById("verdict-cards");
+  const shortLine = document.getElementById("verdict-short-line");
   const noteEl = document.getElementById("verdict-formula-note");
+  const stage = document.getElementById("obs-ring-stage");
   if (!v || !gaugeBox) return;
 
   const score = Math.max(0, Math.min(100, Number(v.readiness_score) || 0));
@@ -1101,13 +1186,15 @@ function renderExecutiveVerdict(data) {
       : v.status_level === "warn"
       ? "var(--amber)"
       : "var(--coral)";
-  const r = 64;
+  if (stage) stage.style.setProperty("--verdict-glow", strokeColor);
+
+  const r = 68;
   const circ = 2 * Math.PI * r;
   const targetOffset = circ * (1 - score / 100);
 
   const arc = svgEl("circle", {
-    cx: 80,
-    cy: 80,
+    cx: 85,
+    cy: 85,
     r,
     class: "gauge-arc",
     stroke: strokeColor,
@@ -1115,22 +1202,25 @@ function renderExecutiveVerdict(data) {
   arc.style.strokeDasharray = `${circ.toFixed(1)}`;
   arc.style.strokeDashoffset = isMotionPaused() ? `${targetOffset.toFixed(1)}` : `${circ.toFixed(1)}`;
 
+  const statusTag =
+    v.status_level === "ok" ? "ÓPTIMO" : v.status_level === "warn" ? "FATIGA ACTIVA" : "RECUPERACIÓN";
+
   const svg = svgEl(
     "svg",
     {
-      viewBox: "0 0 160 160",
+      viewBox: "0 0 170 170",
       class: "gauge-svg",
       role: "img",
-      "aria-label": `Índice compuesto local: ${score} sobre 100`,
+      "aria-label": `Índice compuesto local: ${score} por ciento`,
     },
     [
-      svgEl("circle", { cx: 80, cy: 80, r, class: "gauge-track" }),
+      svgEl("circle", { cx: 85, cy: 85, r, class: "gauge-track" }),
       arc,
-      svgEl("text", { x: 80, y: 84, "text-anchor": "middle", class: "gauge-score-text" }, [
-        document.createTextNode(`${score}`),
+      svgEl("text", { x: 85, y: 90, "text-anchor": "middle", class: "gauge-score-text" }, [
+        document.createTextNode(`${score}%`),
       ]),
-      svgEl("text", { x: 80, y: 105, "text-anchor": "middle", class: "gauge-sub-text" }, [
-        document.createTextNode("ÍNDICE LOCAL / 100"),
+      svgEl("text", { x: 85, y: 112, "text-anchor": "middle", class: "gauge-sub-text" }, [
+        document.createTextNode(statusTag),
       ]),
     ]
   );
@@ -1142,22 +1232,16 @@ function renderExecutiveVerdict(data) {
   }
 
   const sb = statusBadgeInfo(v.status_level);
-  stBadge.textContent = v.date ? `${sb.label} · ${fmtShortDate(v.date)}` : sb.label;
-  stBadge.className = `badge ${sb.cls}`;
-  stLabel.textContent = v.status_label || "";
-  noteEl.textContent = v.formula_note || "";
-
-  cardsBox.replaceChildren(
-    ...(v.cards || []).map((c) =>
-      el("div", { class: `verdict-mini-card ${c.level || "info"}` }, [
-        el("div", { class: "verdict-mini-head" }, [
-          el("span", { class: "verdict-mini-title", text: c.title }),
-          el("span", { class: "verdict-mini-metric", text: c.metric || "" }),
-        ]),
-        el("p", { class: "verdict-mini-text", text: c.text || "" }),
-      ])
-    )
-  );
+  if (stBadge) {
+    stBadge.textContent = v.date ? `${sb.label} · ${fmtShortDate(v.date)}` : sb.label;
+    stBadge.className = `obs-chip ${v.status_level === "ok" ? "obs-chip-ok" : v.status_level === "warn" ? "obs-chip-warn" : "obs-chip-alert"}`;
+  }
+  if (stLabel) stLabel.textContent = v.status_label || "";
+  if (shortLine) {
+    const firstCard = (v.cards || [])[0];
+    shortLine.textContent = firstCard?.text || "";
+  }
+  if (noteEl) noteEl.textContent = v.formula_note || "";
 }
 
 function renderCrossAnalysis(data) {
@@ -1170,38 +1254,38 @@ function renderCrossAnalysis(data) {
   groupsBox.replaceChildren(
     ...groups.map((g) => {
       const cls = g.category === "run" ? "cat-run" : g.category === "other" ? "cat-other" : "cat-rest";
-      const badgeCls = g.category === "run" ? "badge-alert" : g.category === "other" ? "badge-warn" : "badge-ok";
+      const badgeCls = g.category === "run" ? "obs-chip-alert" : g.category === "other" ? "obs-chip-warn" : "obs-chip-ok";
       const rhrDeltaStr =
         g.rhr_delta_avg !== null && g.rhr_delta_avg !== undefined
-          ? `${g.rhr_delta_avg > 0 ? "+" : ""}${g.rhr_delta_avg} bpm`
+          ? `${g.rhr_delta_avg > 0 ? "+" : ""}${g.rhr_delta_avg}`
           : "—";
       const spo2Str =
         g.spo2_min_avg !== null && g.spo2_min_avg !== undefined
-          ? `${g.spo2_min_avg} % (${g.spo2_lt90_total} <90)`
+          ? `${g.spo2_min_avg}% (${g.spo2_lt90_total}<90)`
           : "—";
 
-      return el("article", { class: `card cross-group-card ${cls}` }, [
-        el("header", { class: "card-header" }, [
+      return el("article", { class: `obs-card obs-group-card ${cls}` }, [
+        el("header", { class: "obs-card-header" }, [
           el("div", {}, [
             el("h3", { text: g.label }),
             el("p", {
-              class: "card-sub",
-              text: g.dates?.length ? `Días (n=${g.n}): ${g.dates.map(fmtShortDate).join(", ")}` : "Sin muestras en ventana",
+              class: "obs-muted",
+              text: g.dates?.length ? `Días: ${g.dates.map(fmtShortDate).join(", ")}` : "Sin muestras",
             }),
           ]),
-          el("span", { class: `badge ${badgeCls}`, text: `n = ${g.n}` }),
+          el("span", { class: `obs-chip ${badgeCls}`, text: `n = ${g.n}` }),
         ]),
         el("div", { class: "cross-group-metrics" }, [
           el("div", { class: "cg-stat" }, [
-            el("span", { text: "Sueño neto" }),
+            el("span", { text: "Sueño" }),
             el("strong", { text: g.sleep_avg_min ? fmtMin(g.sleep_avg_min) : "—" }),
           ]),
           el("div", { class: "cg-stat" }, [
-            el("span", { text: "rHR (Δ medio)" }),
+            el("span", { text: "rHR (Δ)" }),
             el("strong", { text: g.rhr_avg !== null ? `${g.rhr_avg} (${rhrDeltaStr})` : "—" }),
           ]),
           el("div", { class: "cg-stat" }, [
-            el("span", { text: "HRV media" }),
+            el("span", { text: "HRV" }),
             el("strong", { text: g.hrv_avg !== null ? `${g.hrv_avg} ms` : "—" }),
           ]),
           el("div", { class: "cg-stat" }, [
@@ -1213,8 +1297,8 @@ function renderCrossAnalysis(data) {
             el("strong", { text: spo2Str }),
           ]),
           el("div", { class: "cg-stat" }, [
-            el("span", { text: "Respiración" }),
-            el("strong", { text: "Sin dato (null)" }),
+            el("span", { text: "Resp." }),
+            el("strong", { text: "null" }),
           ]),
         ]),
       ]);
@@ -1224,7 +1308,7 @@ function renderCrossAnalysis(data) {
   const matrix = cross.t_minus_1_matrix || [];
   if (!matrix.length) {
     tbody.replaceChildren(
-      el("tr", {}, [el("td", { colspan: 9, text: "Aún no hay noches con datos suficientes para cruzar contra el día anterior." })])
+      el("tr", {}, [el("td", { colspan: 9, text: "Aún no hay noches suficientes para cruzar contra el día anterior." })])
     );
     return;
   }
@@ -1236,7 +1320,7 @@ function renderCrossAnalysis(data) {
       const actNames = (row.prev_activities || []).map((a) => a.label_es);
       const uniqueTypes = [...new Set(actNames)];
       const prevSummary = row.prev_activities?.length
-        ? `${uniqueTypes.join(" + ")}${row.prev_distance_m >= 50 ? ` · ${(row.prev_distance_m / 1000).toFixed(2)} km` : ""} (TRIMP ${row.prev_banister_m})`
+        ? `${uniqueTypes.join(" + ")}${row.prev_distance_m >= 50 ? ` · ${(row.prev_distance_m / 1000).toFixed(2)} km` : ""} (TR ${row.prev_banister_m})`
         : "Descanso";
 
       const rhrTxt =
@@ -1252,7 +1336,7 @@ function renderCrossAnalysis(data) {
         type: "button",
         class: "row-btn",
         text: row.date,
-        title: "Seleccionar esta noche y abrir detalles",
+        title: "Seleccionar esta fecha",
         onclick: () => setSelectedDay(row.date),
       });
 
@@ -1267,7 +1351,7 @@ function renderCrossAnalysis(data) {
         el("td", { text: row.sleep_hr_mean !== null ? `${row.sleep_hr_mean} bpm` : "—" }),
         el("td", { text: row.hrv_rmssd !== null ? `${row.hrv_rmssd} ms` : "—" }),
         el("td", { text: spTxt }),
-        el("td", { text: "— (null)" }),
+        el("td", { text: "null" }),
         el("td", { class: "cell-takeaway", text: row.takeaway || "—" }),
       ]);
     })
@@ -1285,29 +1369,29 @@ function renderWorkoutsCross(data) {
 
   if (!rf) {
     rfBadge.textContent = "Sin trote";
-    rfBadge.className = "badge badge-info";
+    rfBadge.className = "obs-chip obs-chip-muted";
     rfBody.replaceChildren(
-      el("div", { class: "chart-empty", text: "Aún no hay sesiones de tipo Run o VirtualRun en la ventana cargada." })
+      el("div", { class: "chart-empty", text: "Aún no hay sesiones Run o VirtualRun en la ventana cargada." })
     );
   } else {
     const pahrBad = rf.pahr_pct !== null && rf.pahr_pct >= 5.0;
     const rhrBad = rf.next_night && rf.next_night.rhr_delta !== null && rf.next_night.rhr_delta >= 3;
     rfBadge.textContent = pahrBad || rhrBad ? "Alta exigencia / fatiga aguda" : "Respuesta controlada";
-    rfBadge.className = `badge ${pahrBad || rhrBad ? "badge-warn" : "badge-ok"}`;
+    rfBadge.className = `obs-chip ${pahrBad || rhrBad ? "obs-chip-warn" : "obs-chip-ok"}`;
     rfSub.textContent = `${rf.date} ${rf.time_hhmm || ""} · ${rf.name} (${rf.label_es})`;
 
     const nn = rf.next_night;
     const inspectBtn = el("button", {
       type: "button",
-      class: "btn btn-ghost btn-sm",
+      class: "obs-btn obs-btn-subtle",
       text: "Abrir curva ~1 Hz de este trote",
       onclick: () => selectActivity(rf.activity_id),
     });
     const nightBtn = nn
       ? el("button", {
           type: "button",
-          class: "btn btn-ghost btn-sm",
-          text: `Ver noche ${fmtShortDate(nn.date)} en Sueño y Noche`,
+          class: "obs-btn obs-btn-subtle",
+          text: `Ver noche ${fmtShortDate(nn.date)} en Noche`,
           onclick: () => {
             setSelectedDay(nn.date);
             activateMainTab("main-panel-sleep", false);
@@ -1318,41 +1402,33 @@ function renderWorkoutsCross(data) {
     rfBody.replaceChildren(
       el("div", { class: "run-focus-split" }, [
         el("div", { class: "run-focus-pane" }, [
-          el("span", { class: "run-focus-kicker", text: "Sesión de trote medida" }),
+          el("span", { class: "obs-kicker obs-kicker-coral", text: "Sesión de trote medida" }),
           el("div", { class: "run-focus-metrics" }, [
             el("span", { text: `Distancia: ${rf.distance_km} km` }),
             el("span", { text: `Duración: ${fmtSec(rf.duration_s)}` }),
             el("span", { text: `Ritmo: ${fmtPace(rf.pace_s_km)}` }),
             el("span", { text: `FC: ${rf.hr_avg ?? "—"} / ${rf.hr_max ?? "—"} bpm` }),
             el("span", {
-              text: `TRIMP cal.: ${rf.banister_real_m ?? "—"} vs reloj ${rf.banister_watch_cfg ?? "—"} (${rf.watch_bias_pct ?? "—"} %)`,
+              text: `TRIMP cal.: ${rf.banister_real_m ?? "—"} vs reloj ${rf.banister_watch_cfg ?? "—"} (${rf.watch_bias_pct ?? "—"}%)`,
             }),
             el("span", {
-              text: `Desacople Pa:Hr: ${rf.pahr_pct !== null ? `${rf.pahr_pct >= 0 ? "+" : ""}${rf.pahr_pct} %` : "—"}`,
+              text: `Pa:Hr: ${rf.pahr_pct !== null ? `${rf.pahr_pct >= 0 ? "+" : ""}${rf.pahr_pct}%` : "—"}`,
             }),
           ]),
           inspectBtn,
         ]),
         el("div", { class: "run-focus-pane" }, [
-          el("span", { class: "run-focus-kicker", text: nn ? `Huella en la noche siguiente (${nn.date})` : "Noche siguiente" }),
+          el("span", { class: "obs-kicker", text: nn ? `Huella noche siguiente (${nn.date})` : "Noche siguiente" }),
           nn
             ? el("div", { class: "run-focus-metrics" }, [
                 el("span", { text: `Sueño neto: ${fmtMin(nn.sleep_net_min)}` }),
-                el("span", {
-                  text: `Fases: Prof. ${nn.deep_pct ?? "—"} % · REM ${nn.rem_pct ?? "—"} %`,
-                }),
-                el("span", {
-                  text: `rHR: ${nn.rhr ?? "—"} bpm (${nn.rhr_delta > 0 ? "+" : ""}${nn.rhr_delta ?? 0})`,
-                }),
-                el("span", {
-                  text: `Pulso nocturno: ${nn.sleep_hr_mean ?? "—"} bpm`,
-                }),
-                el("span", {
-                  text: `SpO₂: mín ${nn.spo2_min ?? "—"} % (${nn.spo2_lt90 ?? 0} <90 %)`,
-                }),
-                el("span", { text: "Respiración: sin dato exportado (null)" }),
+                el("span", { text: `Fases: Prof. ${nn.deep_pct ?? "—"}% · REM ${nn.rem_pct ?? "—"}%` }),
+                el("span", { text: `rHR: ${nn.rhr ?? "—"} bpm (${nn.rhr_delta > 0 ? "+" : ""}${nn.rhr_delta ?? 0})` }),
+                el("span", { text: `Pulso nocturno: ${nn.sleep_hr_mean ?? "—"} bpm` }),
+                el("span", { text: `SpO₂: mín ${nn.spo2_min ?? "—"}% (${nn.spo2_lt90 ?? 0} <90%)` }),
+                el("span", { text: "Respiración: sin dato (null)" }),
               ])
-            : el("p", { class: "muted", text: "Aún no hay noche posterior registrada tras este trote." }),
+            : el("p", { class: "obs-muted", text: "Sin noche posterior registrada tras este trote." }),
           nightBtn,
         ]),
       ])
@@ -1365,54 +1441,54 @@ function renderWorkoutsCross(data) {
       const nn = wt.next_night || {};
       const badgeText = wt.is_running
         ? wt.pahr_avg !== null
-          ? `Pa:Hr ${wt.pahr_avg >= 0 ? "+" : ""}${wt.pahr_avg} %`
+          ? `Pa:Hr ${wt.pahr_avg >= 0 ? "+" : ""}${wt.pahr_avg}%`
           : "Trote"
         : wt.ppg_caveat
-        ? "Límite PPG muñeca"
+        ? "Límite PPG"
         : `${wt.sessions} ses.`;
-      const badgeCls = wt.is_running ? "badge-alert" : wt.ppg_caveat ? "badge-warn" : "badge-info";
+      const badgeCls = wt.is_running ? "obs-chip-alert" : wt.ppg_caveat ? "obs-chip-warn" : "obs-chip-muted";
 
       const nnLine =
         nn.n_nights > 0
-          ? `Noche siguiente (n=${nn.n_nights}): sueño ${nn.sleep_avg_min ? fmtMin(nn.sleep_avg_min) : "—"} · rHR ${
+          ? `Noche siguiente (n=${nn.n_nights}): ${nn.sleep_avg_min ? fmtMin(nn.sleep_avg_min) : "—"} · rHR ${
               nn.rhr_avg ?? "—"
-            } (${nn.rhr_delta_avg !== null && nn.rhr_delta_avg !== undefined ? `${nn.rhr_delta_avg > 0 ? "+" : ""}${nn.rhr_delta_avg}` : "—"}) · SpO₂ mín ${
+            } (${nn.rhr_delta_avg !== null && nn.rhr_delta_avg !== undefined ? `${nn.rhr_delta_avg > 0 ? "+" : ""}${nn.rhr_delta_avg}` : "—"}) · SpO₂ ${
               nn.spo2_min_avg ?? "—"
-            } %`
-          : "Sin noche posterior registrada en ventana.";
+            }%`
+          : "Sin noche posterior en ventana.";
 
       return el(
         "button",
         {
           type: "button",
-          class: `card workout-type-card ${wt.is_running ? "is-running" : ""}`,
+          class: `obs-card workout-type-card ${wt.is_running ? "is-running" : ""}`,
           onclick: () => {
             const match = (data.activities || []).find((a) => a.type === wt.type);
             if (match) selectActivity(match.id);
           },
         },
         [
-          el("div", { class: "card-header" }, [
+          el("div", { class: "obs-card-header" }, [
             el("div", {}, [
               el("h3", { text: wt.label_es }),
               el("p", {
-                class: "card-sub",
-                text: `${wt.sessions} sesión(es) · ${fmtSec(wt.total_duration_s)}${
+                class: "obs-muted",
+                text: `${wt.sessions} ses. · ${fmtSec(wt.total_duration_s)}${
                   wt.total_distance_m >= 50 ? ` · ${(wt.total_distance_m / 1000).toFixed(2)} km` : ""
                 }`,
               }),
             ]),
-            el("span", { class: `badge ${badgeCls}`, text: badgeText }),
+            el("span", { class: `obs-chip ${badgeCls}`, text: badgeText }),
           ]),
           el("div", { class: "wt-metrics" }, [
             el("div", { class: "cg-stat" }, [
               el("span", { text: "FC med / pico" }),
-              el("strong", { text: `${wt.hr_avg_mean ?? "—"} / ${wt.hr_max_peak ?? "—"} bpm` }),
+              el("strong", { text: `${wt.hr_avg_mean ?? "—"} / ${wt.hr_max_peak ?? "—"}` }),
             ]),
             el("div", { class: "cg-stat" }, [
-              el("span", { text: "TRIMP cal. (sesgo)" }),
+              el("span", { text: "TRIMP cal." }),
               el("strong", {
-                text: `${wt.banister_real_m_total} (${wt.watch_bias_pct !== null ? `${wt.watch_bias_pct} %` : "—"})`,
+                text: `${wt.banister_real_m_total} (${wt.watch_bias_pct !== null ? `${wt.watch_bias_pct}%` : "—"})`,
               }),
             ]),
           ]),
@@ -2974,23 +3050,33 @@ function initLiveEvents() {
   const es = new EventSource("/api/events");
 
   es.addEventListener("ready", () => {
-    pill.className = "pill pill-live";
-    text.textContent = "En vivo";
+    if (pill) pill.className = "obs-live-dot";
+    if (text) text.textContent = "En vivo";
   });
 
   es.addEventListener("update", () => {
-    pill.className = "pill pill-live";
-    text.textContent = "En vivo";
+    if (pill) pill.className = "obs-live-dot";
+    if (text) text.textContent = "En vivo";
     loadOverview(true);
   });
 
   es.addEventListener("error", () => {
-    pill.className = "pill pill-warn";
-    text.textContent = "Reconectando…";
+    if (pill) pill.className = "obs-live-dot is-warn";
+    if (text) text.textContent = "Reconectando…";
   });
 }
 
 function initControls() {
+  // Accesos rápidos del Hero Performance Obsidian
+  document.getElementById("btn-jump-trote")?.addEventListener("click", () => {
+    const rf = state.overview?.cross_analysis?.running_focus;
+    activateMainTab("main-panel-workouts", false);
+    if (rf?.activity_id) selectActivity(rf.activity_id);
+  });
+  document.getElementById("btn-jump-night")?.addEventListener("click", () => {
+    activateMainTab("main-panel-sleep", false);
+  });
+
   // Navegación global de días
   document.getElementById("global-day-select")?.addEventListener("change", (ev) => {
     setSelectedDay(ev.target.value);

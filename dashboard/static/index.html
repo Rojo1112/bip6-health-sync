@@ -192,6 +192,124 @@
             <!-- Alertas cronobiológicas activas (Leota 2025 <4 h · Gardiner 2023 cafeína) -->
             <div id="cross-timing-alerts" class="obs-timing-alerts" hidden></div>
 
+            <!-- Perilla de Desgaste Físico (TRIMP 48h) + Gasto Calórico Diario (BMR + Pasos + Sesiones) y Biometría Base -->
+            <section aria-labelledby="energy-load-heading" class="obs-section obs-energy-section">
+              <div class="obs-section-head">
+                <h2 id="energy-load-heading">Desgaste físico, gasto calórico diario y biometría base</h2>
+                <span id="athlete-base-summary" class="obs-muted">Biometría base local · Mifflin-St Jeor (1990)</span>
+              </div>
+
+              <div class="obs-energy-grid">
+                <!-- Perilla semicircular de desgaste -->
+                <article class="obs-card obs-dial-card">
+                  <div class="obs-dial-head">
+                    <div>
+                      <span class="obs-kicker">PERILLA DE CARGA Y DESGASTE (48 H)</span>
+                      <p class="obs-muted">Banister TRIMPexp 1 Hz calibrado · hoy + ayer</p>
+                    </div>
+                    <span id="dial-zone-chip" class="obs-chip obs-chip-muted">—</span>
+                  </div>
+
+                  <div class="obs-dial-stage">
+                    <svg class="obs-dial-svg" viewBox="0 0 300 164" role="img" aria-label="Perilla de desgaste físico 48 horas">
+                      <path class="obs-dial-track" d="M 40 140 A 110 110 0 0 1 260 140" />
+                      <path id="dial-arc" class="obs-dial-arc" d="M 40 140 A 110 110 0 0 1 260 140" />
+                      <text x="34" y="158" class="obs-dial-lbl" text-anchor="middle">0</text>
+                      <text x="150" y="18" class="obs-dial-lbl" text-anchor="middle">Óptimo</text>
+                      <text x="266" y="158" class="obs-dial-lbl" text-anchor="middle">Máx</text>
+                      <g id="dial-needle" class="obs-dial-needle">
+                        <line x1="150" y1="140" x2="150" y2="44" class="obs-dial-needle-line" />
+                        <circle cx="150" cy="140" r="7.5" class="obs-dial-hub" />
+                        <circle cx="150" cy="140" r="3.2" class="obs-dial-hub-dot" />
+                      </g>
+                    </svg>
+                    <div class="obs-dial-readout">
+                      <strong id="dial-trimp-val" class="obs-dial-num">—</strong>
+                      <span class="obs-unit">TRIMP 48h</span>
+                    </div>
+                    <p id="dial-trimp-sub" class="obs-dial-sub">—</p>
+                  </div>
+
+                  <div id="dial-nutri-box" class="obs-nutri-inline"></div>
+                </article>
+
+                <!-- Desglose transparente de Gasto Calórico (TDEE) + Biometría Base -->
+                <article class="obs-card obs-tdee-card">
+                  <div class="obs-dial-head">
+                    <div>
+                      <span class="obs-kicker">GASTO CALÓRICO DIARIO (DE DÓNDE SALE EL TOTAL)</span>
+                      <p id="tdee-band-line" class="obs-muted">Rango realista ±15 %</p>
+                    </div>
+                    <span class="obs-chip obs-chip-muted">Mifflin-St Jeor + NEAT + EAT</span>
+                  </div>
+
+                  <div class="obs-tdee-total">
+                    <strong id="tdee-total-val" class="obs-big-num">—</strong>
+                    <span class="obs-unit">kcal* est.</span>
+                  </div>
+
+                  <div class="obs-stacked-bar" role="presentation">
+                    <div id="tdee-bar-bmr" class="obs-s-seg obs-s-bmr"></div>
+                    <div id="tdee-bar-neat" class="obs-s-seg obs-s-neat"></div>
+                    <div id="tdee-bar-eat" class="obs-s-seg obs-s-eat"></div>
+                  </div>
+
+                  <div class="obs-tdee-legend">
+                    <div class="obs-tdee-item">
+                      <span class="obs-tdee-lbl"><i class="swatch sw-indigo"></i>Basal (BMR)</span>
+                      <strong id="tdee-bmr-val">—</strong>
+                      <span id="tdee-bmr-meta" class="obs-muted">—</span>
+                    </div>
+                    <div class="obs-tdee-item">
+                      <span class="obs-tdee-lbl"><i class="swatch sw-sky"></i>Pasos (NEAT)</span>
+                      <strong id="tdee-neat-val">—</strong>
+                      <span id="tdee-neat-meta" class="obs-muted">—</span>
+                    </div>
+                    <div class="obs-tdee-item">
+                      <span class="obs-tdee-lbl"><i class="swatch sw-emerald"></i>Ejercicio (EAT)</span>
+                      <strong id="tdee-eat-val">—</strong>
+                      <span id="tdee-eat-meta" class="obs-muted">—</span>
+                    </div>
+                  </div>
+
+                  <div id="tdee-sessions-list" class="obs-eat-list"></div>
+
+                  <p id="tdee-caveat-text" class="obs-caveat-mini"></p>
+
+                  <details class="obs-disclosure">
+                    <summary>Editar biometría base local (peso, altura, fecha de nacimiento)</summary>
+                    <form id="athlete-profile-form" class="obs-athlete-form" novalidate>
+                      <div class="obs-athlete-fields">
+                        <label>
+                          <span>Peso (kg)</span>
+                          <input type="number" id="ap-weight" name="weight_kg" min="30" max="250" step="0.1" required />
+                        </label>
+                        <label>
+                          <span>Altura (cm)</span>
+                          <input type="number" id="ap-height" name="height_cm" min="120" max="240" step="0.5" required />
+                        </label>
+                        <label>
+                          <span>Nacimiento</span>
+                          <input type="date" id="ap-birth" name="birth_date" required />
+                        </label>
+                        <label>
+                          <span>Sexo bio.</span>
+                          <select id="ap-sex" name="sex">
+                            <option value="male">Masculino</option>
+                            <option value="female">Femenino</option>
+                          </select>
+                        </label>
+                      </div>
+                      <div class="form-actions">
+                        <button type="submit" class="obs-btn obs-btn-primary" id="btn-save-athlete">Guardar biometría local</button>
+                        <span id="athlete-status" class="form-status" role="status" aria-live="polite"></span>
+                      </div>
+                    </form>
+                  </details>
+                </article>
+              </div>
+            </section>
+
             <!-- Radiografía interactiva del día seleccionado: qué significa · por qué está así · qué hacer -->
             <section aria-labelledby="day-insights-heading" class="obs-section obs-insights-section">
               <div class="obs-section-head">
@@ -620,6 +738,32 @@
                       <span id="j-rpe-hint" class="hint">Opcional · 1 = suave · 10 = máximo</span>
                       <input type="number" id="j-rpe" name="rpe" min="1" max="10" step="1" inputmode="numeric" placeholder="1–10" aria-describedby="j-rpe-hint" data-error="j-rpe-error" />
                       <div id="j-rpe-error" class="error-msg"><span role="img" aria-label="Error">⚠</span> Entero entre 1 y 10.</div>
+                    </div>
+                  </div>
+
+                  <div class="form-row-2">
+                    <div class="field">
+                      <label for="j-kcal">Alimentación aprox. (kcal)</label>
+                      <span class="hint">Opcional · se cruza contra tu TDEE</span>
+                      <input type="number" id="j-kcal" name="kcal_intake" min="0" max="12000" step="10" inputmode="numeric" placeholder="Ej.: 2400" />
+                    </div>
+                    <div class="field">
+                      <label for="j-protein">Proteína (g)</label>
+                      <span class="hint">Opcional · meta 1,6–2,0 g/kg</span>
+                      <input type="number" id="j-protein" name="protein_g" min="0" max="500" step="1" inputmode="numeric" placeholder="Ej.: 155" />
+                    </div>
+                  </div>
+
+                  <div class="form-row-2">
+                    <div class="field">
+                      <label for="j-water">Agua (L)</label>
+                      <span class="hint">Opcional · litros totales</span>
+                      <input type="number" id="j-water" name="water_l" min="0" max="15" step="0.1" inputmode="decimal" placeholder="Ej.: 2.8" />
+                    </div>
+                    <div class="field">
+                      <label for="j-last-meal">Hora última comida</label>
+                      <span class="hint">Opcional · cruza con rHR nocturno</span>
+                      <input type="time" id="j-last-meal" name="last_meal_time" />
                     </div>
                   </div>
 

@@ -36,6 +36,7 @@ from dashboard.metrics import (  # noqa: E402
     build_overview,
     compute_data_version,
     load_activity_detail,
+    save_athlete_profile,
     save_journal_entry,
 )
 
@@ -348,6 +349,33 @@ def make_handler(
                 return
 
             path = urlparse(self.path).path
+
+            if path == "/api/athlete-profile":
+                try:
+                    length = int(self.headers.get("Content-Length") or "0")
+                except ValueError:
+                    self._send_json(400, {"error": "invalid_content_length"})
+                    return
+                if length <= 0 or length > MAX_POST_BYTES:
+                    self._send_json(413 if length > MAX_POST_BYTES else 400, {"error": "invalid_body_size"})
+                    return
+                raw = _read_exact(self.rfile, length)
+                try:
+                    body = json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    self._send_json(400, {"error": "invalid_json"})
+                    return
+                if not isinstance(body, dict):
+                    self._send_json(400, {"error": "expected_json_object"})
+                    return
+                with journal_lock:
+                    try:
+                        profile = save_athlete_profile(data_dir, body)
+                    except ValueError as exc:
+                        self._send_json(400, {"error": str(exc)})
+                        return
+                self._send_json(200, {"ok": True, "profile": profile})
+                return
 
             if path == "/api/journal":
                 try:

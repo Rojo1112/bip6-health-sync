@@ -196,6 +196,27 @@ def save_journal_entry(data_dir: Path, payload: dict[str, Any]) -> dict[str, Any
         raise ValueError("invalid_preworkout_time")
     notes = str(payload.get("notes") or "").strip()[:400]
 
+    def _opt_float(key: str, lo: float, hi: float) -> float | None:
+        val = payload.get(key)
+        if val is None or val == "":
+            return None
+        if isinstance(val, bool):
+            raise ValueError(f"invalid_{key}")
+        try:
+            fv = float(val)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"invalid_{key}") from exc
+        if not math.isfinite(fv) or not lo <= fv <= hi:
+            raise ValueError(f"out_of_range_{key}")
+        return round(fv, 2)
+
+    kcal_intake = _opt_float("kcal_intake", 0.0, 12000.0)
+    protein_g = _opt_float("protein_g", 0.0, 500.0)
+    water_l = _opt_float("water_l", 0.0, 15.0)
+    last_meal_time = str(payload.get("last_meal_time") or "").strip()
+    if last_meal_time and not TIME_HHMM_RE.match(last_meal_time):
+        raise ValueError("invalid_last_meal_time")
+
     entries = load_journal(data_dir)
     if (
         morning_feel is None
@@ -203,6 +224,10 @@ def save_journal_entry(data_dir: Path, payload: dict[str, Any]) -> dict[str, Any
         and not preworkout
         and not preworkout_time
         and not notes
+        and kcal_intake is None
+        and protein_g is None
+        and water_l is None
+        and not last_meal_time
     ):
         entries.pop(raw_date, None)
         saved_entry: dict[str, Any] | None = None
@@ -215,6 +240,10 @@ def save_journal_entry(data_dir: Path, payload: dict[str, Any]) -> dict[str, Any
                 "preworkout": preworkout,
                 "preworkout_time": preworkout_time,
                 "notes": notes,
+                "kcal_intake": int(round(kcal_intake)) if kcal_intake is not None else None,
+                "protein_g": int(round(protein_g)) if protein_g is not None else None,
+                "water_l": water_l,
+                "last_meal_time": last_meal_time,
                 "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
             }
         )
@@ -232,6 +261,277 @@ def save_journal_entry(data_dir: Path, payload: dict[str, Any]) -> dict[str, Any
         mode=0o600,
     )
     return {"date": raw_date, "entry": saved_entry, "total_entries": len(ordered)}
+
+
+def _age_on_date(birth_date_str: str | None, ref_day: date) -> int | None:
+    if not birth_date_str or not DATE_RE.match(birth_date_str):
+        return None
+    try:
+        bd = date.fromisoformat(birth_date_str)
+    except ValueError:
+        return None
+    age = ref_day.year - bd.year - ((ref_day.month, ref_day.day) < (bd.month, bd.day))
+    return age if 10 <= age <= 110 else None
+
+
+def load_athlete_profile(data_dir: Path) -> dict[str, Any]:
+    """Lee data/athlete_profile.json (solo local, nunca subido al repo publico)."""
+    doc = _read_json(data_dir / "athlete_profile.json")
+    if not isinstance(doc, dict):
+        return {
+            "configured": False,
+            "weight_kg": 75.0,
+            "height_cm": 175.0,
+            "birth_date": None,
+            "age_years": 25,
+            "sex": "male",
+        }
+    w = _safe_num(doc.get("weight_kg"))
+    h = _safe_num(doc.get("height_cm"))
+    bd = str(doc.get("birth_date") or "").strip() or None
+    age_fb = _safe_int(doc.get("age_years"))
+    sex = str(doc.get("sex") or "male").strip().lower()
+    if sex not in ("male", "female"):
+        sex = "male"
+    today_d = datetime.now().astimezone().date()
+    age_calc = _age_on_date(bd, today_d) or (age_fb if (age_fb and 10 <= age_fb <= 110) else 25)
+    return {
+        "configured": bool(w and h),
+        "weight_kg": round(w, 1) if (w and 30.0 <= w <= 250.0) else 75.0,
+        "height_cm": round(h, 1) if (h and 120.0 <= h <= 240.0) else 175.0,
+        "birth_date": bd if (bd and DATE_RE.match(bd)) else None,
+        "age_years": age_calc,
+        "sex": sex,
+    }
+
+
+def save_athlete_profile(data_dir: Path, payload: dict[str, Any]) -> dict[str, Any]:
+    """Valida y guarda la biometria base del atleta en data/athlete_profile.json (0600)."""
+    def _req_num(key: str, lo: float, hi: float) -> float:
+        val = payload.get(key)
+        if isinstance(val, bool) or val is None or val == "":
+            raise ValueError(f"invalid_{key}")
+        try:
+            fv = float(val)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"invalid_{key}") from exc
+        if not math.isfinite(fv) or not lo <= fv <= hi:
+            raise ValueError(f"out_of_range_{key}")
+        return round(fv, 1)
+
+    weight_kg = _req_num("weight_kg", 30.0, 250.0)
+    height_cm = _req_num("height_cm", 120.0, 240.0)
+    sex = str(payload.get("sex") or "male").strip().lower()
+    if sex not in ("male", "female"):
+        raise ValueError("invalid_sex")
+
+    birth_date = str(payload.get("birth_date") or "").strip()
+    age_years: int | None = None
+    if birth_date:
+        if not DATE_RE.match(birth_date):
+            raise ValueError("invalid_birth_date")
+        date.fromisoformat(birth_date)
+        age_years = _age_on_date(birth_date, datetime.now().astimezone().date())
+        if age_years is None:
+            raise ValueError("out_of_range_birth_date")
+    else:
+        raw_age = payload.get("age_years")
+        if isinstance(raw_age, bool) or raw_age is None or raw_age == "":
+            raise ValueError("invalid_age_years")
+        age_years = int(raw_age)
+        if not 10 <= age_years <= 110:
+            raise ValueError("out_of_range_age_years")
+
+    doc = strip_gps(
+        {
+            "schema": "bip6-athlete-profile-v1",
+            "weight_kg": weight_kg,
+            "height_cm": height_cm,
+            "birth_date": birth_date or None,
+            "age_years": age_years,
+            "sex": sex,
+            "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        }
+    )
+    atomic_write_text(
+        data_dir / "athlete_profile.json",
+        json.dumps(doc, ensure_ascii=False, indent=2) + "\n",
+        mode=0o600,
+    )
+    return load_athlete_profile(data_dir)
+
+
+def _build_energy_and_load(
+    daily_series: list[dict[str, Any]],
+    activities: list[dict[str, Any]],
+    algorithm_audit: dict[str, Any],
+    profile: dict[str, Any],
+) -> dict[str, Any]:
+    """Calcula TDEE diario transparente (BMR Mifflin-St Jeor + NEAT pasos sin doble conteo + EAT sesiones) y perilla de desgaste."""
+    w = float(profile.get("weight_kg") or 75.0)
+    h = float(profile.get("height_cm") or 175.0)
+    sex = str(profile.get("sex") or "male")
+    birth_date = profile.get("birth_date")
+    age_fallback = int(profile.get("age_years") or 25)
+    bmi = round(w / ((h / 100.0) ** 2), 1) if h > 0 else None
+    prot_lo = int(round(w * 1.6))
+    prot_hi = int(round(w * 2.0))
+    # Coste energetico aproximado por paso caminando ajustado al peso (~0.040 kcal/paso a 75 kg)
+    kcal_per_step = round(0.00054 * w, 4)
+
+    load_algo = next((a for a in (algorithm_audit.get("algorithms") or []) if a.get("id") == "load"), {})
+    cmp_by_id = {str(x["id"]): x for x in (load_algo.get("activities") or []) if x.get("id")}
+
+    acts_by_day: dict[str, list[dict[str, Any]]] = {}
+    for a in activities:
+        ad = a.get("date")
+        if ad:
+            acts_by_day.setdefault(ad, []).append(a)
+
+    # TRIMP diario para calcular media 7d y perilla de desgaste
+    trimp_by_day: dict[str, float] = {}
+    for d in daily_series:
+        dk = d.get("date")
+        if not dk:
+            continue
+        t_sum = 0.0
+        for a in acts_by_day.get(dk, []):
+            cm = cmp_by_id.get(str(a.get("id")), {})
+            b_val = cm.get("banister_real_m")
+            t_sum += float(b_val) if isinstance(b_val, (int, float)) else float(a.get("trimp") or a.get("load") or 0.0)
+        trimp_by_day[dk] = round(t_sum, 1)
+
+    recent_7_trimps = [trimp_by_day.get(d["date"], 0.0) for d in daily_series[-7:] if d.get("date")]
+    trimp_7d_avg = round(sum(recent_7_trimps) / len(recent_7_trimps), 1) if recent_7_trimps else 0.0
+
+    by_day: dict[str, dict[str, Any]] = {}
+    dates_ordered = [d["date"] for d in daily_series if d.get("date")]
+    for idx, d in enumerate(daily_series):
+        dk = d.get("date")
+        if not dk:
+            continue
+        try:
+            ref_d = date.fromisoformat(dk)
+        except ValueError:
+            ref_d = datetime.now().astimezone().date()
+        age_d = _age_on_date(birth_date, ref_d) or age_fallback
+        bmr_kcal = int(round(10.0 * w + 6.25 * h - 5.0 * age_d + (5.0 if sex == "male" else -161.0)))
+
+        day_acts = acts_by_day.get(dk, [])
+        eat_sessions: list[dict[str, Any]] = []
+        eat_kcal = 0
+        steps_in_workouts_est = 0
+        for a in day_acts:
+            cals = int(round(float(a.get("calories") or 0)))
+            eat_kcal += cals
+            dur_s = int(a.get("duration_s") or 0)
+            atype = str(a.get("type") or "Workout")
+            # Evitar doble conteo de pasos en sesiones de trote o caminata
+            if atype in ("Run", "VirtualRun", "Walk", "Hike"):
+                cad = _safe_num(a.get("cadence_avg"))
+                # Intervals suele reportar cadencia por pierna (~80 spm) o total (~160 spm)
+                spm_total = (cad * 2.0 if (cad and cad < 120) else cad) or (155.0 if "Run" in atype else 105.0)
+                steps_in_workouts_est += int(round((dur_s / 60.0) * spm_total))
+            eat_sessions.append(
+                {
+                    "id": a.get("id"),
+                    "name": a.get("name") or atype,
+                    "type": atype,
+                    "time_hhmm": a.get("time_hhmm") or "",
+                    "duration_s": dur_s,
+                    "calories": cals,
+                }
+            )
+
+        steps_total = int(d.get("steps") or 0)
+        steps_neat_net = max(0, steps_total - steps_in_workouts_est)
+        neat_kcal = int(round(steps_neat_net * kcal_per_step))
+        tdee_kcal = bmr_kcal + neat_kcal + eat_kcal
+        tdee_low = int(round(tdee_kcal * 0.85))
+        tdee_high = int(round(tdee_kcal * 1.15))
+
+        trimp_day = trimp_by_day.get(dk, 0.0)
+        prev_dk = dates_ordered[idx - 1] if idx > 0 else None
+        trimp_prev = trimp_by_day.get(prev_dk, 0.0) if prev_dk else 0.0
+        trimp_2d = round(trimp_day + trimp_prev, 1)
+        # Escala de perilla: 140 TRIMP acumulados en 48h = 100% desgaste agudo
+        strain_pct = max(0, min(100, int(round((trimp_2d / 140.0) * 100.0))))
+        if strain_pct >= 80:
+            strain_zone = "Sobrecarga aguda"
+            strain_level = "alert"
+        elif strain_pct >= 55:
+            strain_zone = "Carga alta"
+            strain_level = "warn"
+        elif strain_pct >= 25:
+            strain_zone = "Estímulo productivo"
+            strain_level = "ok"
+        else:
+            strain_zone = "Descarga / reposo"
+            strain_level = "info"
+
+        j = d.get("journal") if isinstance(d.get("journal"), dict) else {}
+        kcal_in = j.get("kcal_intake")
+        prot_in = j.get("protein_g")
+        water_in = j.get("water_l")
+        last_meal = j.get("last_meal_time") or ""
+        balance_kcal = (int(kcal_in) - tdee_kcal) if isinstance(kcal_in, (int, float)) else None
+
+        if balance_kcal is not None:
+            if balance_kcal < -500:
+                nutri_fb = f"Ingesta {int(kcal_in)} kcal ({balance_kcal} kcal vs TDEE estimado): déficit marcado en día con desgaste {trimp_day} TRIMP; vigila recuperación y proteína ({prot_lo}–{prot_hi} g)."
+            elif balance_kcal > 450:
+                nutri_fb = f"Ingesta {int(kcal_in)} kcal (+{balance_kcal} kcal vs TDEE estimado): superávit energético útil si buscas ganancia o recarga de glucógeno."
+            else:
+                nutri_fb = f"Ingesta {int(kcal_in)} kcal ({'+' if balance_kcal >= 0 else ''}{balance_kcal} kcal vs TDEE): balance energético controlado dentro del margen de error del wearable."
+        else:
+            nutri_fb = f"Registra tu alimentación en Lab y Diario (meta orientativa proteína {prot_lo}–{prot_hi} g/día) para cruzar balance energético y hora de cena contra tu sueño."
+
+        by_day[dk] = {
+            "date": dk,
+            "age_years": age_d,
+            "bmr_kcal": bmr_kcal,
+            "steps_total": steps_total,
+            "steps_in_workouts_est": steps_in_workouts_est,
+            "steps_neat_net": steps_neat_net,
+            "kcal_per_step": kcal_per_step,
+            "neat_kcal": neat_kcal,
+            "eat_kcal": eat_kcal,
+            "eat_sessions": eat_sessions,
+            "tdee_kcal": tdee_kcal,
+            "tdee_low_kcal": tdee_low,
+            "tdee_high_kcal": tdee_high,
+            "trimp_day": trimp_day,
+            "trimp_prev": trimp_prev,
+            "trimp_2d": trimp_2d,
+            "trimp_7d_avg": trimp_7d_avg,
+            "strain_pct": strain_pct,
+            "strain_zone": strain_zone,
+            "strain_level": strain_level,
+            "nutrition": {
+                "kcal_intake": kcal_in,
+                "protein_g": prot_in,
+                "water_l": water_in,
+                "last_meal_time": last_meal,
+                "balance_kcal": balance_kcal,
+                "feedback": nutri_fb,
+            },
+        }
+
+    return {
+        "athlete_profile": {
+            **profile,
+            "bmi": bmi,
+            "protein_goal_lo_g": prot_lo,
+            "protein_goal_hi_g": prot_hi,
+            "kcal_per_step": kcal_per_step,
+        },
+        "caveat": (
+            "[límite científico] BMR calculado con Mifflin-St Jeor (1990). En gasto calórico de muñeca, "
+            "Shcherbina et al. (2017) hallaron error 27–93 % y O'Driscoll et al. (2020, BJSM) + Fuller et al. (2020) "
+            "confirman que ningún reloj mide calorías exactas. Usa el TDEE como rango orientativo (±15 %) y calibra con tu peso medio semanal."
+        ),
+        "by_day": by_day,
+    }
 
 
 def _extract_sleep_from_watch(sleep_obj: Any, day_str: str) -> dict[str, Any] | None:
@@ -881,6 +1181,13 @@ def build_overview(data_dir: Path) -> dict[str, Any]:
         cross_analysis,
         algorithm_audit,
     )
+    athlete_profile = load_athlete_profile(data_dir)
+    energy_and_load = _build_energy_and_load(
+        daily_series,
+        activities_clean,
+        algorithm_audit,
+        athlete_profile,
+    )
 
     return {
         "generated_at": now.isoformat(timespec="seconds"),
@@ -890,6 +1197,7 @@ def build_overview(data_dir: Path) -> dict[str, Any]:
         "sync_status": sync_summary,
         "rolling_7d": rolling_7d,
         "executive_verdict": executive_verdict,
+        "energy_and_load": energy_and_load,
         "cross_analysis": cross_analysis,
         "sleep_diagnostics": sleep_diagnostics,
         "local_synthesis": local_synthesis,

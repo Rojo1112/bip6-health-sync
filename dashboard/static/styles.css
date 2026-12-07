@@ -136,13 +136,15 @@
 
 body {
   margin: 0;
-  font-family: "Inter", "Cantarell", "Segoe UI", system-ui, -apple-system, sans-serif;
+  font-family: "Inter", system-ui, -apple-system, sans-serif;
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   background: var(--bg);
   color: var(--text);
-  line-height: 1.48;
+  line-height: 1.5;
   font-size: 0.92rem;
   font-variant-numeric: tabular-nums;
   -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
 }
 
 .visually-hidden:where(:not(:focus-within, :active)) {
@@ -1765,4 +1767,278 @@ body {
 
 .obs-live-dot.is-error {
   background: var(--coral);
+}
+
+/* ==================== PERILLA DE DESGASTE + TDEE + BIOMETRÍA BASE ==================== */
+
+h1,
+h2,
+h3 {
+  font-family: "Inter", system-ui, sans-serif;
+  letter-spacing: -0.022em;
+  font-weight: 650;
+}
+
+.obs-kicker {
+  font-family: "Inter", system-ui, sans-serif;
+  font-weight: 600;
+  letter-spacing: 0.065em;
+}
+
+.obs-energy-grid {
+  display: grid;
+  grid-template-columns: 0.95fr 1.25fr;
+  gap: 1rem;
+}
+
+@media (max-width: 960px) {
+  .obs-energy-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.obs-dial-card,
+.obs-tdee-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.9rem;
+}
+
+.obs-dial-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 0.75rem;
+}
+
+.obs-dial-head p {
+  margin: 0.2rem 0 0;
+  font-size: 0.8rem;
+}
+
+.obs-dial-stage {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding-top: 0.25rem;
+}
+
+.obs-dial-svg {
+  width: 100%;
+  max-width: 295px;
+  height: auto;
+  overflow: visible;
+}
+
+.obs-dial-track {
+  fill: none;
+  stroke: color-mix(in srgb, var(--text) 8%, transparent);
+  stroke-width: 13;
+  stroke-linecap: round;
+}
+
+.obs-dial-arc {
+  fill: none;
+  stroke: var(--amber);
+  stroke-width: 13;
+  stroke-linecap: round;
+  stroke-dasharray: 345.6;
+  stroke-dashoffset: 345.6;
+  transition: stroke-dashoffset 780ms cubic-bezier(0.22, 1, 0.36, 1), stroke 450ms ease;
+}
+
+.obs-dial-lbl {
+  fill: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.obs-dial-needle {
+  transform-origin: 150px 140px;
+  transform: rotate(-90deg);
+  transition: transform 780ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.obs-dial-needle-line {
+  stroke: var(--text);
+  stroke-width: 2.8;
+  stroke-linecap: round;
+}
+
+.obs-dial-hub {
+  fill: var(--text);
+}
+
+.obs-dial-hub-dot {
+  fill: var(--bg);
+}
+
+.obs-dial-readout {
+  display: flex;
+  align-items: baseline;
+  gap: 0.4rem;
+  margin-top: -1.45rem;
+}
+
+.obs-dial-num {
+  font-size: 1.95rem;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  line-height: 1;
+}
+
+.obs-dial-sub {
+  margin: 0.35rem 0 0;
+  font-size: 0.8rem;
+  color: var(--muted);
+  text-align: center;
+}
+
+.obs-nutri-inline {
+  margin-top: auto;
+  padding: 0.8rem 0.9rem;
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--surface-2) 60%, transparent);
+  border: 1px solid var(--border);
+  font-size: 0.8rem;
+  line-height: 1.45;
+  color: color-mix(in srgb, var(--text) 88%, var(--muted));
+}
+
+.obs-tdee-total {
+  display: flex;
+  align-items: baseline;
+  gap: 0.45rem;
+}
+
+.obs-stacked-bar {
+  height: 14px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+  display: flex;
+  gap: 3px;
+  padding: 2px;
+  overflow: hidden;
+}
+
+.obs-s-seg {
+  height: 100%;
+  border-radius: 999px;
+  width: 0%;
+  transition: width 680ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.obs-s-bmr {
+  background: var(--indigo);
+}
+
+.obs-s-neat {
+  background: var(--sky);
+}
+
+.obs-s-eat {
+  background: var(--emerald);
+}
+
+.obs-tdee-legend {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.65rem;
+}
+
+@media (max-width: 640px) {
+  .obs-tdee-legend {
+    grid-template-columns: 1fr;
+  }
+}
+
+.obs-tdee-item {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  padding: 0.7rem 0.8rem;
+  border-radius: 13px;
+  background: color-mix(in srgb, var(--surface-2) 45%, transparent);
+  border: 1px solid var(--border);
+}
+
+.obs-tdee-lbl {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+
+.obs-tdee-item strong {
+  font-size: 1.15rem;
+  font-weight: 680;
+  letter-spacing: -0.02em;
+}
+
+.obs-tdee-item .obs-muted {
+  font-size: 0.73rem;
+}
+
+.obs-eat-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+.obs-eat-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.32rem 0.7rem;
+  border-radius: 999px;
+  font-size: 0.76rem;
+  background: color-mix(in srgb, var(--emerald) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--emerald) 24%, transparent);
+  color: var(--text);
+}
+
+.obs-caveat-mini {
+  margin: 0;
+  font-size: 0.74rem;
+  color: var(--muted);
+  line-height: 1.45;
+}
+
+.obs-athlete-form {
+  margin-top: 0.75rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.obs-athlete-fields {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.6rem;
+}
+
+@media (max-width: 680px) {
+  .obs-athlete-fields {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.obs-athlete-fields label {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  font-size: 0.74rem;
+  color: var(--muted);
+}
+
+.obs-athlete-fields input,
+.obs-athlete-fields select {
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  padding: 0.42rem 0.55rem;
+  font: inherit;
+  font-size: 0.82rem;
 }

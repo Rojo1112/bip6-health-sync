@@ -482,6 +482,7 @@ function setSelectedDay(dateStr) {
 
   renderDayNavigator(state.overview);
   renderExecutiveVerdict(state.overview);
+  renderEnergyAndLoad(state.overview);
   renderKpis(state.overview);
   renderCrossAnalysis(state.overview);
   renderSleepDeepSection(state.overview);
@@ -1416,6 +1417,192 @@ function renderExecutiveVerdict(data) {
       timingBox.replaceChildren();
     }
   }
+}
+
+function renderEnergyAndLoad(data) {
+  const block = data.energy_and_load;
+  if (!block) return;
+  const prof = block.athlete_profile || {};
+  const dayKey = state.selectedDay || data.today;
+  const d = (block.by_day && dayKey && block.by_day[dayKey]) || null;
+
+  const baseSum = document.getElementById("athlete-base-summary");
+  if (baseSum) {
+    const bmiTxt = prof.bmi ? ` · IMC ${prof.bmi}` : "";
+    baseSum.textContent = `Biometría base local: ${prof.weight_kg ?? "—"} kg · ${prof.height_cm ?? "—"} cm · ${
+      d?.age_years ?? prof.age_years ?? "—"
+    } años${bmiTxt} · Meta proteína ${prof.protein_goal_lo_g ?? "—"}–${prof.protein_goal_hi_g ?? "—"} g/día`;
+  }
+
+  // Sincronizar inputs del editor local de biometria base (solo si no tiene foco)
+  const apForm = document.getElementById("athlete-profile-form");
+  if (apForm && !apForm.contains(document.activeElement)) {
+    if (prof.weight_kg != null) apForm.elements.weight_kg.value = prof.weight_kg;
+    if (prof.height_cm != null) apForm.elements.height_cm.value = prof.height_cm;
+    if (prof.birth_date) apForm.elements.birth_date.value = prof.birth_date;
+    if (prof.sex) apForm.elements.sex.value = prof.sex;
+  }
+
+  const caveatEl = document.getElementById("tdee-caveat-text");
+  if (caveatEl && block.caveat) caveatEl.textContent = block.caveat;
+  if (!d) return;
+
+  // 1) Perilla semicircular animada de Carga y Desgaste (48h)
+  const dialArc = document.getElementById("dial-arc");
+  const dialNeedle = document.getElementById("dial-needle");
+  const dialVal = document.getElementById("dial-trimp-val");
+  const dialSub = document.getElementById("dial-trimp-sub");
+  const dialChip = document.getElementById("dial-zone-chip");
+  const dialLen = 345.6;
+  const pct = Math.max(0, Math.min(100, Number(d.strain_pct) || 0)) / 100;
+  const dialColor =
+    d.strain_level === "alert"
+      ? "var(--coral)"
+      : d.strain_level === "warn"
+      ? "var(--amber)"
+      : d.strain_level === "ok"
+      ? "var(--emerald)"
+      : "var(--sky)";
+
+  if (dialArc) {
+    dialArc.style.stroke = dialColor;
+    dialArc.style.strokeDashoffset = `${(dialLen * (1 - pct)).toFixed(1)}`;
+  }
+  if (dialNeedle) {
+    const deg = -90 + pct * 180;
+    dialNeedle.style.transform = `rotate(${deg.toFixed(1)}deg)`;
+  }
+  if (dialVal) dialVal.textContent = `${d.trimp_2d}`;
+  if (dialSub) {
+    dialSub.textContent = `Hoy ${d.trimp_day} + ayer ${d.trimp_prev} TRIMP · media diaria 7d: ${d.trimp_7d_avg} TRIMP`;
+  }
+  if (dialChip) {
+    dialChip.textContent = d.strain_zone || "—";
+    dialChip.className = `obs-chip ${
+      d.strain_level === "alert"
+        ? "obs-chip-alert"
+        : d.strain_level === "warn"
+        ? "obs-chip-warn"
+        : d.strain_level === "ok"
+        ? "obs-chip-ok"
+        : "obs-chip-muted"
+    }`;
+  }
+
+  // Bloque de alimentación y retroalimentación del día
+  const nutriBox = document.getElementById("dial-nutri-box");
+  if (nutriBox && d.nutrition) {
+    const n = d.nutrition;
+    const parts = [];
+    if (n.kcal_intake != null) parts.push(`Ingesta: ${n.kcal_intake.toLocaleString("es-CO")} kcal`);
+    if (n.protein_g != null) parts.push(`Proteína: ${n.protein_g} g`);
+    if (n.water_l != null) parts.push(`Agua: ${n.water_l} L`);
+    if (n.last_meal_time) parts.push(`Última comida: ${n.last_meal_time}`);
+    nutriBox.replaceChildren(
+      el("strong", { text: "Alimentación y retroalimentación: " }),
+      parts.length ? `${parts.join(" · ")}. ` : "",
+      n.feedback || ""
+    );
+  }
+
+  // 2) Desglose transparente de Gasto Calórico Diario (TDEE)
+  const totalEl = document.getElementById("tdee-total-val");
+  const bandEl = document.getElementById("tdee-band-line");
+  if (totalEl) totalEl.textContent = d.tdee_kcal.toLocaleString("es-CO");
+  if (bandEl) {
+    bandEl.textContent = `${fmtShortDate(d.date)} · Rango realista ±15 %: ${d.tdee_low_kcal.toLocaleString(
+      "es-CO"
+    )} – ${d.tdee_high_kcal.toLocaleString("es-CO")} kcal`;
+  }
+
+  const tot = Math.max(1, d.tdee_kcal);
+  const bBmr = document.getElementById("tdee-bar-bmr");
+  const bNeat = document.getElementById("tdee-bar-neat");
+  const bEat = document.getElementById("tdee-bar-eat");
+  if (bBmr) bBmr.style.width = `${((d.bmr_kcal / tot) * 100).toFixed(1)}%`;
+  if (bNeat) bNeat.style.width = `${((d.neat_kcal / tot) * 100).toFixed(1)}%`;
+  if (bEat) bEat.style.width = `${((d.eat_kcal / tot) * 100).toFixed(1)}%`;
+
+  const setTxt = (id, txt) => {
+    const n = document.getElementById(id);
+    if (n) n.textContent = txt;
+  };
+  setTxt("tdee-bmr-val", `${d.bmr_kcal.toLocaleString("es-CO")} kcal`);
+  setTxt("tdee-bmr-meta", `Mifflin-St Jeor (${d.age_years} años)`);
+  setTxt("tdee-neat-val", `${d.neat_kcal.toLocaleString("es-CO")} kcal`);
+  setTxt(
+    "tdee-neat-meta",
+    d.steps_in_workouts_est > 0
+      ? `${d.steps_total.toLocaleString("es-CO")} − ${d.steps_in_workouts_est.toLocaleString(
+          "es-CO"
+        )} entreno = ${d.steps_neat_net.toLocaleString("es-CO")} netos × ${d.kcal_per_step}`
+      : `${d.steps_total.toLocaleString("es-CO")} pasos × ${d.kcal_per_step} kcal/paso`
+  );
+  setTxt("tdee-eat-val", `${d.eat_kcal.toLocaleString("es-CO")} kcal*`);
+  setTxt(
+    "tdee-eat-meta",
+    d.eat_sessions.length ? `${d.eat_sessions.length} sesión(es) registradas` : "Sin sesiones registradas"
+  );
+
+  // Lista sesión por sesión
+  const sessBox = document.getElementById("tdee-sessions-list");
+  if (sessBox) {
+    if (d.eat_sessions.length) {
+      sessBox.replaceChildren(
+        ...d.eat_sessions.map((s) =>
+          el("span", { class: "obs-eat-pill" }, [
+            el("strong", { text: `${s.calories} kcal*` }),
+            ` ${s.name} (${fmtSec(s.duration_s)})`,
+          ])
+        )
+      );
+    } else {
+      sessBox.replaceChildren(
+        el("span", { class: "obs-muted", text: "Sin sesiones de ejercicio ese día (gasto = BMR + pasos)." })
+      );
+    }
+  }
+}
+
+function initAthleteProfileForm() {
+  const form = document.getElementById("athlete-profile-form");
+  const statusEl = document.getElementById("athlete-status");
+  const btn = document.getElementById("btn-save-athlete");
+  if (!form) return;
+  form.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    if (!form.reportValidity()) return;
+    if (btn) btn.disabled = true;
+    if (statusEl) {
+      statusEl.textContent = "Guardando…";
+      statusEl.classList.remove("is-error");
+    }
+    try {
+      const payload = {
+        weight_kg: Number(form.elements.weight_kg.value),
+        height_cm: Number(form.elements.height_cm.value),
+        birth_date: form.elements.birth_date.value.trim(),
+        sex: form.elements.sex.value,
+      };
+      const resp = await fetch("/api/athlete-profile", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": CSRF_TOKEN },
+        body: JSON.stringify(payload),
+      });
+      const res = await resp.json();
+      if (!resp.ok || !res.ok) throw new Error(res.error || `HTTP ${resp.status}`);
+      if (statusEl) statusEl.textContent = "Biometría local guardada ✓";
+      showToast("Biometría base actualizada (guardada solo en local 0600).");
+      await loadOverview(false);
+    } catch (err) {
+      if (statusEl) {
+        statusEl.textContent = `Error: ${err.message}`;
+        statusEl.classList.add("is-error");
+      }
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
 }
 
 function renderCrossAnalysis(data) {
@@ -3063,6 +3250,10 @@ function populateJournalForm(dateStr) {
   form.elements.preworkout_time.value = entry?.preworkout_time || "";
   form.elements.morning_feel.value = entry?.morning_feel ?? "";
   form.elements.rpe.value = entry?.rpe ?? "";
+  if (form.elements.kcal_intake) form.elements.kcal_intake.value = entry?.kcal_intake ?? "";
+  if (form.elements.protein_g) form.elements.protein_g.value = entry?.protein_g ?? "";
+  if (form.elements.water_l) form.elements.water_l.value = entry?.water_l ?? "";
+  if (form.elements.last_meal_time) form.elements.last_meal_time.value = entry?.last_meal_time || "";
   form.elements.notes.value = entry?.notes || "";
   const st = document.getElementById("journal-status");
   if (st) {
@@ -3098,6 +3289,10 @@ function initJournalForm() {
       preworkout_time: form.elements.preworkout_time.value.trim(),
       morning_feel: form.elements.morning_feel.value === "" ? null : Number(form.elements.morning_feel.value),
       rpe: form.elements.rpe.value === "" ? null : Number(form.elements.rpe.value),
+      kcal_intake: form.elements.kcal_intake?.value === "" ? null : Number(form.elements.kcal_intake?.value),
+      protein_g: form.elements.protein_g?.value === "" ? null : Number(form.elements.protein_g?.value),
+      water_l: form.elements.water_l?.value === "" ? null : Number(form.elements.water_l?.value),
+      last_meal_time: (form.elements.last_meal_time?.value || "").trim(),
       notes: form.elements.notes.value.trim(),
     };
 
@@ -3216,6 +3411,7 @@ async function loadOverview(isAutoUpdate = false) {
     renderSyncStrip(data);
     renderDayNavigator(data);
     renderExecutiveVerdict(data);
+    renderEnergyAndLoad(data);
     renderKpis(data);
     renderCrossAnalysis(data);
     renderSleepDeepSection(data);
@@ -3389,6 +3585,7 @@ function initControls() {
 initThemeAndMotion();
 initMainTabs();
 initControls();
+initAthleteProfileForm();
 initJournalForm();
 loadOverview(false);
 initLiveEvents();

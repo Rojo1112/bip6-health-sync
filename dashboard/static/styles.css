@@ -2048,7 +2048,7 @@ h3 {
 .obs-sources-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 1rem;
+  gap: 0.85rem;
 }
 
 @media (max-width: 860px) {
@@ -2058,53 +2058,103 @@ h3 {
 }
 
 .obs-source-card {
-  display: flex;
-  flex-direction: column;
-  gap: 0.7rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  padding: 0.85rem 1rem;
+  transition: border-color 200ms ease, background 200ms ease;
 }
 
-.obs-source-top {
+.obs-source-card:hover {
+  border-color: var(--border-strong);
+}
+
+.obs-source-card[open] {
+  background: color-mix(in srgb, var(--surface-2) 55%, var(--surface));
+}
+
+.obs-source-summary {
+  list-style: none;
+  cursor: pointer;
   display: flex;
   justify-content: space-between;
-  align-items: flex-start;
-  gap: 0.6rem;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.obs-source-summary::-webkit-details-marker {
+  display: none;
 }
 
 .obs-source-title {
-  font-size: 0.96rem;
-  font-weight: 650;
-  margin: 0.15rem 0 0;
+  font-size: 0.88rem;
+  font-weight: 620;
+  margin: 0.1rem 0 0;
+  color: var(--text);
+}
+
+.obs-source-detail {
+  margin-top: 0.75rem;
+  padding-top: 0.7rem;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  animation: obsInsightReveal 220ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .obs-source-metrics {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.45rem;
+  gap: 0.4rem;
 }
 
 .obs-source-pill {
   font-family: "JetBrains Mono", ui-monospace, monospace;
-  font-size: 0.73rem;
-  padding: 0.28rem 0.6rem;
+  font-size: 0.72rem;
+  padding: 0.24rem 0.55rem;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--surface-2) 65%, transparent);
+  background: color-mix(in srgb, var(--bg) 55%, transparent);
   border: 1px solid var(--border);
   color: var(--text);
 }
 
 .obs-source-body {
   margin: 0;
-  font-size: 0.81rem;
+  font-size: 0.8rem;
   line-height: 1.48;
-  color: color-mix(in srgb, var(--text) 85%, var(--muted));
+  color: color-mix(in srgb, var(--text) 84%, var(--muted));
 }
 
 .obs-source-alert {
   margin: 0;
-  font-size: 0.76rem;
+  font-size: 0.75rem;
   color: var(--amber);
-  padding: 0.45rem 0.65rem;
+  padding: 0.42rem 0.6rem;
   border-radius: 10px;
-  background: color-mix(in srgb, var(--amber) 9%, transparent);
-  border: 1px solid color-mix(in srgb, var(--amber) 24%, transparent);
+  background: color-mix(in srgb, var(--amber) 8%, transparent);
+  border: 1px solid color-mix(in srgb, var(--amber) 22%, transparent);
+}
+
+/* Reducción de ruido visual: secciones con más aire y chips más sutiles */
+.obs-section {
+  gap: 0.85rem;
+}
+
+.obs-section-head h2 {
+  font-size: 1.02rem;
+  font-weight: 620;
+}
+
+.obs-section-head .obs-muted {
+  font-size: 0.78rem;
+}
+
+.obs-chip {
+  font-weight: 550;
+  letter-spacing: 0.01em;
+}
+
+.obs-caveat-mini {
+  margin-top: 0.5rem;
 }

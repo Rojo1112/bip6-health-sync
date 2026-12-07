@@ -469,6 +469,15 @@ function initMainTabs() {
 
 // -------------------- Navegación global de días + Monitor Cardíaco --------------------
 
+function fmtWatchBias(pct, verbose = false) {
+  if (pct === null || pct === undefined || Number.isNaN(Number(pct))) return "—";
+  const v = Number(pct);
+  const abs = Math.abs(v);
+  if (abs < 0.5) return verbose ? "sin sesgo frente al reloj" : "sin sesgo";
+  if (v < 0) return verbose ? `reloj subestimó ${abs.toFixed(1)} %` : `reloj ↓${Math.round(abs)}%`;
+  return verbose ? `reloj sobrestimó ${abs.toFixed(1)} %` : `reloj ↑${Math.round(abs)}%`;
+}
+
 function getSelectedDayRow() {
   const series = state.overview?.daily_series || [];
   return series.find((d) => d.date === state.selectedDay) || series[series.length - 1] || null;
@@ -710,7 +719,9 @@ function renderKpis(data) {
   if (pSpo2Mini) {
     const sp = row.spo2_sleep;
     pSpo2Mini.textContent = sp
-      ? `SpO₂ med ${sp.median}% / p05 ${sp.p05}% (${sp.lt90_clustered_pairs === 0 ? "0 pares <90%" : `${sp.lt90_clustered_pairs} par <90%`})`
+      ? sp.lt90_clustered_pairs > 0
+        ? `SpO₂ ${sp.median}% · ${sp.lt90_clustered_pairs} par <90%`
+        : `SpO₂ ${sp.median}%`
       : `Media 7d: ${fmtMin(r7.sleep_avg_min)}`;
   }
 
@@ -736,33 +747,59 @@ function renderKpis(data) {
     pStepsMini.textContent = `${stStr}${batStr}`;
   }
 
-  // Pilar 4: Banner Cruce T-1 · Impacto del último trote
+  // Pilar 4: Actividad del día seleccionado (prioriza las sesiones reales de ese día; fallback al último trote)
   const rf = data.cross_analysis?.running_focus;
+  const dayActs = (data.activities || []).filter((a) => a.date === row.date);
+  const dayEnergy = data.energy_and_load?.by_day?.[row.date] || null;
   const tKicker = document.getElementById("p-trote-kicker");
   const tHead = document.getElementById("p-trote-headline");
   const tSub = document.getElementById("p-trote-sub");
   const tStats = document.getElementById("p-trote-stats");
-  if (rf && tHead && tStats) {
+  if (dayActs.length && tHead && tStats) {
+    const totalDur = dayActs.reduce((acc, a) => acc + (a.duration_s || 0), 0);
+    const totalCals = dayActs.reduce((acc, a) => acc + (a.calories || 0), 0);
+    const topPeak = Math.max(...dayActs.map((a) => a.hr_max || 0));
+    const names = dayActs.map((a) => a.name).slice(0, 3).join(" · ");
+    if (tKicker) tKicker.textContent = `ACTIVIDAD DEL DÍA · ${fmtShortDate(row.date)}`;
+    tHead.textContent = `${dayActs.length} sesión${dayActs.length > 1 ? "es" : ""} · ${fmtSec(totalDur)} · ${totalCals} kcal*`;
+    if (tSub) {
+      const tdeeNote = dayEnergy ? ` · TDEE est. ${dayEnergy.tdee_kcal.toLocaleString("es-CO")} kcal` : "";
+      tSub.textContent = `${names}${tdeeNote}`;
+    }
+    tStats.replaceChildren(
+      el("div", { class: "obs-mini-stat" }, [
+        el("span", { text: "TRIMP hoy" }),
+        el("strong", { text: dayEnergy ? `${dayEnergy.trimp_day}` : "—" }),
+      ]),
+      el("div", { class: "obs-mini-stat" }, [
+        el("span", { text: "FC pico" }),
+        el("strong", { text: topPeak > 0 ? `${topPeak} bpm` : "—" }),
+      ]),
+      el("div", { class: "obs-mini-stat" }, [
+        el("span", { text: "Desgaste 48h" }),
+        el("strong", { text: dayEnergy ? `${dayEnergy.trimp_2d}` : "—" }),
+      ])
+    );
+  } else if (rf && tHead && tStats) {
     const nn = rf.next_night;
     const lateAl = rf.late_exercise_alert;
     if (tKicker) {
       tKicker.textContent = lateAl
-        ? `CRUCE T-1 · TROTE (${fmtShortDate(rf.date)}) · REGLA <4 H (${lateAl.gap_label})`
-        : `CRUCE T-1 · ÚLTIMO TROTE (${fmtShortDate(rf.date)})`;
+        ? `SIN SESIONES EL ${fmtShortDate(row.date)} · ÚLTIMO TROTE (${fmtShortDate(rf.date)})`
+        : `ÚLTIMO TROTE SUSTANCIAL (${fmtShortDate(rf.date)})`;
     }
-    tHead.textContent = `${rf.distance_km} km · TRIMP calibrado ${rf.banister_real_m ?? "—"} (reloj ${rf.banister_watch_cfg ?? "—"}, ${rf.watch_bias_pct ?? "—"}%)`;
+    tHead.textContent = `${rf.distance_km} km · TRIMP ${rf.banister_real_m ?? "—"} (${fmtWatchBias(rf.watch_bias_pct)})`;
     if (tSub) {
-      const pahrWarn = rf.pahr_non_stationary
-        ? `Pa:Hr no estacionario (${rf.pahr_walk_pct}% caminata · sin baróm.)`
-        : "Pa:Hr sin barómetro";
       tSub.textContent = nn
-        ? `Huella ${fmtShortDate(nn.date)}: ${fmtMin(nn.sleep_net_min)} · rHR ${nn.rhr ?? "—"} (${nn.rhr_delta > 0 ? "+" : ""}${nn.rhr_delta ?? 0}) · SpO₂ med ${nn.spo2_median ?? "—"}% · ${pahrWarn}`
-        : `${rf.name} · FC ${rf.hr_avg ?? "—"}/${rf.hr_max ?? "—"} bpm · ${pahrWarn}`;
+        ? `Noche siguiente (${fmtShortDate(nn.date)}): ${fmtMin(nn.sleep_net_min)} · rHR ${nn.rhr ?? "—"} bpm (${
+            nn.rhr_delta > 0 ? "+" : ""
+          }${nn.rhr_delta ?? 0})`
+        : `${rf.name} · FC ${rf.hr_avg ?? "—"}/${rf.hr_max ?? "—"} bpm`;
     }
     tStats.replaceChildren(
       el("div", { class: "obs-mini-stat" }, [
-        el("span", { text: rf.pahr_non_stationary ? "Pa:Hr (no estac.)" : "Pa:Hr" }),
-        el("strong", { text: rf.pahr_pct !== null ? `${rf.pahr_pct >= 0 ? "+" : ""}${rf.pahr_pct}%` : "—" }),
+        el("span", { text: "Pa:Hr" }),
+        el("strong", { text: rf.pahr_pct !== null ? `${rf.pahr_pct >= 0 ? "+" : ""}${rf.pahr_pct}%` : "N/A" }),
       ]),
       el("div", { class: "obs-mini-stat" }, [
         el("span", { text: "FC pico" }),
@@ -774,8 +811,8 @@ function renderKpis(data) {
       ])
     );
   } else if (tHead) {
-    tHead.textContent = "Sin sesiones de trote en la ventana actual";
-    if (tSub) tSub.textContent = "Registra un Run o VirtualRun en Intervals.icu para activar el cruce T-1.";
+    tHead.textContent = `Sin sesiones registradas el ${fmtShortDate(row.date)}`;
+    if (tSub) tSub.textContent = "Día de descanso o sin actividades sincronizadas.";
     if (tStats) tStats.replaceChildren();
   }
 }
@@ -973,7 +1010,7 @@ function renderAlgorithmComparisonChart(algo, data) {
         bindHoverTooltip(
           rect,
           () =>
-            `${a.date} · ${a.name}\n${b.label}: ${b.val}\nCalibrado: ${realV} · Sin calibrar: ${watchV} (${a.watch_bias_pct ?? "—"}%)\nIntervals TRIMP: ${ivV}${
+            `${a.date} · ${a.name}\n${b.label}: ${b.val}\nCalibrado: ${realV} · Sin calibrar: ${watchV} (${fmtWatchBias(a.watch_bias_pct, true)})\nIntervals TRIMP: ${ivV}${
               a.pahr
                 ? `\nPa:Hr: ${a.pahr.pahr_pct !== null && a.pahr.pahr_pct !== undefined ? `${a.pahr.pahr_pct >= 0 ? "+" : ""}${a.pahr.pahr_pct} %` : "N/A"} (${a.pahr.caveat_short})`
                 : ""
@@ -1348,7 +1385,6 @@ function renderExecutiveVerdict(data) {
             "details",
             {
               class: "obs-insight-card",
-              open: item.status === "warn" || item.status === "alert" ? "" : null,
             },
             [
               el("summary", { class: "obs-insight-summary" }, [
@@ -1457,58 +1493,64 @@ function renderSourcesFeedback(data) {
           }.`;
   }
 
-  const watchCard = el("article", { class: "obs-card obs-source-card" }, [
-    el("div", { class: "obs-source-top" }, [
+  const watchCard = el("details", { class: "obs-source-card" }, [
+    el("summary", { class: "obs-source-summary" }, [
       el("div", {}, [
         el("span", { class: "obs-kicker", text: `BIOSYNC · ${dev.name || "RELOJ"}` }),
-        el("h3", { class: "obs-source-title", text: `Último paquete ${fmtAge(sync.hours_since_watch)}` }),
+        el("div", {
+          class: "obs-source-title",
+          text: `${fmtAge(sync.hours_since_watch)} · Bat ${dev.battery ?? "—"}% · ${sync.watch_snapshots_count ?? 0} paquetes`,
+        }),
       ]),
       el("span", {
         class: `obs-chip ${watchOk ? "obs-chip-ok" : "obs-chip-warn"}`,
-        text: watchOk ? "Conectado · al día" : "Revisar envío reloj",
+        text: watchOk ? "Al día ▾" : "Revisar ▾",
       }),
     ]),
-    el("div", { class: "obs-source-metrics" }, [
-      el("span", { class: "obs-source-pill", text: `Batería ${dev.battery ?? "—"}%` }),
-      el("span", { class: "obs-source-pill", text: `${sync.watch_snapshots_count ?? 0} snapshots` }),
-      el("span", { class: "obs-source-pill", text: `Últ. pulso ${dev.hr_last ?? "—"} bpm` }),
-      el("span", { class: "obs-source-pill", text: `PAI* ${dev.pai_total ?? "—"}` }),
-      el("span", { class: "obs-source-pill", text: `Rec.* ${dev.recovery_hours ?? "—"} h` }),
+    el("div", { class: "obs-source-detail" }, [
+      el("div", { class: "obs-source-metrics" }, [
+        el("span", { class: "obs-source-pill", text: `Últ. pulso ${dev.hr_last ?? "—"} bpm` }),
+        el("span", { class: "obs-source-pill", text: `PAI* ${dev.pai_total ?? "—"}` }),
+        el("span", { class: "obs-source-pill", text: `Rec.* ${dev.recovery_hours ?? "—"} h` }),
+      ]),
+      el("p", {
+        class: "obs-source-body",
+        text: dayHasSnap
+          ? `Aporta en ${fmtShortDate(dayDate)}: fases ópticas*, pulso nocturno, SpO₂ ${
+              daySpo2 ? `(med ${daySpo2.median}% / p05 ${daySpo2.p05}%)` : "(sin serie)"
+            } y estrés*. Límite: respiración nocturna null.`
+          : `En ${fmtShortDate(dayDate)} no hay snapshot BioSync (cubierto con Intervals.icu).`,
+      }),
+      ...watchAlerts.map((a) => el("p", { class: "obs-source-alert", text: `⚠ ${a.text}` })),
     ]),
-    el("p", {
-      class: "obs-source-body",
-      text: dayHasSnap
-        ? `Aporta en ${fmtShortDate(dayDate)}: fases ópticas*, pulso nocturno minuto a minuto, SpO₂ ${
-            daySpo2 ? `(med ${daySpo2.median}% / p05 ${daySpo2.p05}%)` : "(sin serie)"
-          } y estrés*. Límite: respiración nocturna no exportada (null) y zonas HR de fábrica descalibradas.`
-        : `En ${fmtShortDate(dayDate)} no hay snapshot BioSync (noche cubierta solo con resumen de Intervals.icu).`,
-    }),
-    ...watchAlerts.map((a) => el("p", { class: "obs-source-alert", text: `⚠ ${a.text}` })),
   ]);
 
-  const ivCard = el("article", { class: "obs-card obs-source-card" }, [
-    el("div", { class: "obs-source-top" }, [
+  const ivCard = el("details", { class: "obs-source-card" }, [
+    el("summary", { class: "obs-source-summary" }, [
       el("div", {}, [
-        el("span", { class: "obs-kicker", text: "INTERVALS.ICU · SINCRONIZACIÓN AUTOMÁTICA" }),
-        el("h3", { class: "obs-source-title", text: `Último pull ${fmtAge(sync.hours_since_intervals)}` }),
+        el("span", { class: "obs-kicker", text: "INTERVALS.ICU · SYNC CADA 4 H" }),
+        el("div", {
+          class: "obs-source-title",
+          text: `${fmtAge(sync.hours_since_intervals)} · ${dayHasHrv ? `HRV ${dayRow.hrv_rmssd} ms` : "HRV pendiente"} · ${sync.activities_count ?? 0} sesiones`,
+        }),
       ]),
       el("span", {
         class: `obs-chip ${ivOk ? "obs-chip-ok" : "obs-chip-warn"}`,
-        text: sync.today_hrv_pending ? "HRV hoy pendiente" : ivOk ? "Sincronizado" : "Actualizar",
+        text: sync.today_hrv_pending ? "HRV pendiente ▾" : ivOk ? "Sincronizado ▾" : "Actualizar ▾",
       }),
     ]),
-    el("div", { class: "obs-source-metrics" }, [
-      el("span", { class: "obs-source-pill", text: `${sync.wellness_days_count ?? 0} días wellness` }),
-      el("span", { class: "obs-source-pill", text: `${sync.activities_count ?? 0} sesiones` }),
-      el("span", { class: "obs-source-pill", text: `${sync.streams_count ?? 0} streams 1 Hz` }),
-      el("span", { class: "obs-source-pill", text: dayHasHrv ? `HRV ${dayRow.hrv_rmssd} ms` : "HRV —" }),
-      el("span", { class: "obs-source-pill", text: `GPS filtrado: 0` }),
+    el("div", { class: "obs-source-detail" }, [
+      el("div", { class: "obs-source-metrics" }, [
+        el("span", { class: "obs-source-pill", text: `${sync.wellness_days_count ?? 0} días wellness` }),
+        el("span", { class: "obs-source-pill", text: `${sync.streams_count ?? 0} streams 1 Hz` }),
+        el("span", { class: "obs-source-pill", text: "0 GPS" }),
+      ]),
+      el("p", {
+        class: "obs-source-body",
+        text: `Aporta en ${fmtShortDate(dayDate)}: HRV rMSSD nocturna, streams 1 Hz para Banister calibrado y Pa:Hr, y CTL/ATL (arranque en frío mientras n<42). Fusión incremental diaria sin sobrescribir datos previos.`,
+      }),
+      ...ivAlerts.map((a) => el("p", { class: "obs-source-alert", text: `⚠ ${a.text}` })),
     ]),
-    el("p", {
-      class: "obs-source-body",
-      text: `Aporta en ${fmtShortDate(dayDate)}: HRV rMSSD nocturna, streams segundo a segundo (~1 Hz) para Banister TRIMPexp calibrado y Pa:Hr, además de CTL/ATL (en arranque en frío mientras n<42 días). Todo entra sin coordenadas GPS.`,
-    }),
-    ...ivAlerts.map((a) => el("p", { class: "obs-source-alert", text: `⚠ ${a.text}` })),
   ]);
 
   grid.replaceChildren(watchCard, ivCard);
@@ -1867,7 +1909,7 @@ function renderWorkoutsCross(data) {
             el("span", { text: `Ritmo: ${fmtPace(rf.pace_s_km)}` }),
             el("span", { text: `FC: ${rf.hr_avg ?? "—"} / ${rf.hr_max ?? "—"} bpm` }),
             el("span", {
-              text: `TRIMP cal.: ${rf.banister_real_m ?? "—"} vs reloj ${rf.banister_watch_cfg ?? "—"} (${rf.watch_bias_pct ?? "—"}%)`,
+              text: `TRIMP cal.: ${rf.banister_real_m ?? "—"} (${fmtWatchBias(rf.watch_bias_pct, true)})`,
             }),
             el("span", {
               text: `Pa:Hr: ${rf.pahr_pct !== null ? `${rf.pahr_pct >= 0 ? "+" : ""}${rf.pahr_pct}%` : "—"} [${rf.pahr_caveat || "sin barómetro"}]`,
@@ -1956,7 +1998,7 @@ function renderWorkoutsCross(data) {
             el("div", { class: "cg-stat" }, [
               el("span", { text: "TRIMP cal." }),
               el("strong", {
-                text: `${wt.banister_real_m_total} (${wt.watch_bias_pct !== null ? `${wt.watch_bias_pct}%` : "—"})`,
+                text: `${wt.banister_real_m_total} · ${fmtWatchBias(wt.watch_bias_pct)}`,
               }),
             ]),
           ]),
@@ -3149,7 +3191,7 @@ function renderActivityInspector(act) {
     banVal !== null
       ? el("span", {}, [
           el("strong", { text: "Banister cal.: " }),
-          `${banVal} (reloj ${cmp.watch_bias_pct}%)`,
+          `${banVal} (${fmtWatchBias(cmp.watch_bias_pct)})`,
         ])
       : null,
     cmp?.pahr
@@ -3573,9 +3615,12 @@ function initLiveEvents() {
 function initControls() {
   // Accesos rápidos del Hero Performance Obsidian
   document.getElementById("btn-jump-trote")?.addEventListener("click", () => {
+    const dayActs = (state.overview?.activities || []).filter((a) => a.date === state.selectedDay);
+    const mainDayAct = dayActs.sort((a, b) => (b.duration_s || 0) - (a.duration_s || 0))[0];
     const rf = state.overview?.cross_analysis?.running_focus;
     activateMainTab("main-panel-workouts", false);
-    if (rf?.activity_id) selectActivity(rf.activity_id);
+    const targetId = mainDayAct?.id || rf?.activity_id;
+    if (targetId) selectActivity(targetId);
   });
   document.getElementById("btn-jump-night")?.addEventListener("click", () => {
     activateMainTab("main-panel-sleep", false);

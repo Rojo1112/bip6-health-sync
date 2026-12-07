@@ -98,6 +98,50 @@ def _fmt_hhmm_from_sleep_min(minutes: int) -> str:
     return f"{rem // 60:02d}:{rem % 60:02d}"
 
 
+def _merge_day_watch_payload(prev: dict[str, Any] | None, inc: dict[str, Any]) -> dict[str, Any]:
+    """Fusiona varios snapshots BioSync del mismo dia sin perder sueno ni series HR/SpO2 ya recibidas."""
+    if not isinstance(prev, dict):
+        return inc
+    out = dict(prev)
+    for k, v in inc.items():
+        if v is None:
+            continue
+        if k == "sleep" and isinstance(v, dict) and isinstance(prev.get("sleep"), dict):
+            prev_sl = prev["sleep"]
+            prev_stages = prev_sl.get("stages") if isinstance(prev_sl.get("stages"), list) else []
+            new_stages = v.get("stages") if isinstance(v.get("stages"), list) else []
+            if len(new_stages) < len(prev_stages):
+                merged_sl = dict(v)
+                merged_sl["stages"] = prev_stages
+                if not merged_sl.get("info") and prev_sl.get("info"):
+                    merged_sl["info"] = prev_sl["info"]
+                out["sleep"] = merged_sl
+            else:
+                out["sleep"] = v
+        elif k == "heart_rate" and isinstance(v, dict) and isinstance(prev.get("heart_rate"), dict):
+            prev_hr = prev["heart_rate"]
+            prev_td = prev_hr.get("today") if isinstance(prev_hr.get("today"), list) else []
+            new_td = v.get("today") if isinstance(v.get("today"), list) else []
+            merged_hr = dict(prev_hr)
+            merged_hr.update({hk: hv for hk, hv in v.items() if hv is not None})
+            if len(prev_td) > len(new_td):
+                merged_hr["today"] = prev_td
+            out["heart_rate"] = merged_hr
+        elif k == "daily" and isinstance(v, dict) and isinstance(prev.get("daily"), dict):
+            merged_d = dict(prev["daily"])
+            for dk, dv in v.items():
+                if dv is None:
+                    continue
+                if dk in ("steps", "calories") and isinstance(dv, (int, float)) and isinstance(merged_d.get(dk), (int, float)):
+                    merged_d[dk] = max(merged_d[dk], dv)
+                else:
+                    merged_d[dk] = dv
+            out["daily"] = merged_d
+        else:
+            out[k] = v
+    return out
+
+
 def _snapshot_date_and_time(doc: dict[str, Any], path: Path) -> tuple[str | None, datetime | None]:
     rec = _parse_iso_dt(doc.get("received_at"))
     if rec is not None:
@@ -739,7 +783,9 @@ def build_overview(data_dir: Path) -> dict[str, Any]:
         if not day_str:
             continue
         payload = strip_gps(doc["payload"])
-        latest_snap_by_day[day_str] = (dt_obj, payload, spath.name)
+        prev_tuple = latest_snap_by_day.get(day_str)
+        merged_payload = _merge_day_watch_payload(prev_tuple[1] if prev_tuple else None, payload)
+        latest_snap_by_day[day_str] = (dt_obj, merged_payload, spath.name)
 
         # Fusionar SpO2 deduplicado por timestamp UTC en segundos
         spo2_obj = payload.get("spo2")

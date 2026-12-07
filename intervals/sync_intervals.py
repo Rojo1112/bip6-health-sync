@@ -78,14 +78,25 @@ def merge_by_id(
     for row in existing:
         rid = row.get("id")
         if rid is not None and str(rid):
-            merged[str(rid)] = row
+            merged[str(rid)] = dict(row)
     if isinstance(incoming, list):
         for row in incoming:
             if not isinstance(row, dict):
                 continue
             rid = row.get("id")
-            if rid is not None and str(rid):
-                merged[str(rid)] = row
+            if rid is None or not str(rid):
+                continue
+            key = str(rid)
+            prev = merged.get(key)
+            if prev is None:
+                merged[key] = dict(row)
+            else:
+                # Preservar campos ya medidos si el nuevo sync trae null/vacio temporal
+                combined = dict(prev)
+                for k, v in row.items():
+                    if v is not None or k not in combined:
+                        combined[k] = v
+                merged[key] = combined
     return sorted(merged.values(), key=lambda r: str(r.get(sort_key) or ""), reverse=reverse)
 
 

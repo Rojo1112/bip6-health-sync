@@ -20,8 +20,15 @@ if str(ROOT) not in sys.path:
 
 from common_utils import GPS_BLOCKED_KEYS  # noqa: E402
 from dashboard.algorithms import _calc_pahr_decoupling, _load_stream_map  # noqa: E402
-from dashboard.metrics import _is_caffeine_intake, build_overview, load_activity_detail, save_journal_entry  # noqa: E402
+from dashboard.metrics import (  # noqa: E402
+    _is_caffeine_intake,
+    _merge_day_watch_payload,
+    build_overview,
+    load_activity_detail,
+    save_journal_entry,
+)
 from dashboard.server import LocalDashboardServer, make_handler  # noqa: E402
+from intervals.sync_intervals import merge_by_id  # noqa: E402
 
 
 def _find_gps_keys(node: object, path: str = "") -> list[str]:
@@ -478,6 +485,34 @@ class DashboardMetricsTests(unittest.TestCase):
             self.assertEqual(len(caf_pm), 1)
             self.assertEqual(caf_pm[0]["level"], "warn")
             self.assertIn("(+1d)", caf_pm[0]["badge_label"])
+
+    def test_daily_sync_merges_without_collisions_or_null_overwrite(self) -> None:
+        # 1) Intervals merge_by_id conserva campos ya medidos si el re-sync trae None
+        existing = [{"id": "2025-05-04", "hrv": 87.0, "restingHR": 57, "steps": 4500}]
+        incoming = [{"id": "2025-05-04", "hrv": None, "restingHR": 56, "steps": 5100}]
+        merged = merge_by_id(existing, incoming, sort_key="id")
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0]["hrv"], 87.0)
+        self.assertEqual(merged[0]["restingHR"], 56)
+        self.assertEqual(merged[0]["steps"], 5100)
+
+        # 2) _merge_day_watch_payload conserva sleep.stages y serie HR mas larga del mismo dia
+        am_snap = {
+            "sleep": {"info": {"totalTime": 450}, "stages": [{"model": 4, "start": 10, "stop": 90}]},
+            "heart_rate": {"today": [60] * 400, "last": 64},
+            "daily": {"steps": 1200, "calories": 150, "battery": 90},
+        }
+        pm_snap = {
+            "sleep": {"info": None, "stages": []},
+            "heart_rate": {"today": [62] * 300, "last": 88},
+            "daily": {"steps": 4600, "calories": 600, "battery": 85},
+        }
+        day_merged = _merge_day_watch_payload(am_snap, pm_snap)
+        self.assertEqual(len(day_merged["sleep"]["stages"]), 1)
+        self.assertEqual(len(day_merged["heart_rate"]["today"]), 400)
+        self.assertEqual(day_merged["heart_rate"]["last"], 88)
+        self.assertEqual(day_merged["daily"]["steps"], 4600)
+        self.assertEqual(day_merged["daily"]["battery"], 85)
 
 
 class DashboardServerSecurityTests(unittest.TestCase):

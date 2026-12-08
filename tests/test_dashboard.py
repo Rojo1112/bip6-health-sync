@@ -25,6 +25,7 @@ from dashboard.metrics import (  # noqa: E402
     _merge_day_watch_payload,
     build_overview,
     load_activity_detail,
+    save_athlete_profile,
     save_journal_entry,
 )
 from dashboard.server import LocalDashboardServer, make_handler  # noqa: E402
@@ -513,6 +514,41 @@ class DashboardMetricsTests(unittest.TestCase):
         self.assertEqual(day_merged["heart_rate"]["last"], 88)
         self.assertEqual(day_merged["daily"]["steps"], 4600)
         self.assertEqual(day_merged["daily"]["battery"], 85)
+
+    def test_multi_stim_late_sleep_alert_and_daily_creatine(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ddir = Path(tmp)
+            _build_synthetic_data_dir(ddir)
+            save_athlete_profile(
+                ddir,
+                {
+                    "weight_kg": 80.0,
+                    "height_cm": 180.0,
+                    "birth_date": "2000-01-01",
+                    "sex": "male",
+                    "creatine_daily_g": 5.0,
+                },
+            )
+            # Registrar formula multi-estimulante a las 15:00 el 2025-05-03 (noche 2025-05-04 con sueno tardio)
+            save_journal_entry(
+                ddir,
+                {
+                    "date": "2025-05-03",
+                    "preworkout": "Psychotic SAW (350mg cafeina + TeaCrine + yohimbina)",
+                    "preworkout_time": "15:00",
+                },
+            )
+            ov = build_overview(ddir)
+            el = ov["energy_and_load"]
+            self.assertEqual(el["athlete_profile"]["creatine_daily_g"], 5.0)
+            self.assertGreaterEqual(el["athlete_profile"]["water_goal_l"], 3.0)
+            self.assertTrue(el["by_day"]["2025-05-04"]["stimulant_hr_confounder"])
+            self.assertIn("multi-estimulante", el["by_day"]["2025-05-04"]["strain_plain_explanation"].lower())
+            caf = ov["cross_analysis"]["caffeine_alerts"]
+            self.assertEqual(len(caf), 1)
+            self.assertEqual(caf[0]["level"], "warn")
+            self.assertTrue(caf[0]["multi_stim"])
+            self.assertIn("He et al. (2017", caf[0]["summary"])
 
 
 class DashboardServerSecurityTests(unittest.TestCase):

@@ -34,9 +34,21 @@ NON_STIM_SUPP_RE = re.compile(
     re.IGNORECASE,
 )
 STIM_POS_RE = re.compile(
-    r"\b(?:cafe[ií]na|caf[eé]|espresso|tinto|pre[\s-]?entreno|preworkout|red\s*bull|monster|guaran[aá]|energizante|t[eé]\s+(?:verde|negro)|mate)\b",
+    r"\b(?:cafe[ií]na|caf[eé]|espresso|tinto|pre[\s-]?entreno|preworkout|red\s*bull|monster|guaran[aá]|energizante|t[eé]\s+(?:verde|negro)|mate|psychotic|saw|teacrin\w*|theacrin\w*|yohimbin\w*|rauwolscin\w*)\b",
     re.IGNORECASE,
 )
+HIGH_STIM_RE = re.compile(
+    r"(?:psychotic|\bsaw\b|teacrin\w*|theacrin\w*|yohimbin\w*|rauwolscin\w*|dicaffeine|di[\s-]?caffeine|dmha|3[5-9]\d\s*mg|4\d\d\s*mg)",
+    re.IGNORECASE,
+)
+TEACRINE_RE = re.compile(r"(?:teacrin\w*|theacrin\w*|psychotic|\bsaw\b)", re.IGNORECASE)
+YOHIMBINE_RE = re.compile(r"(?:yohimbin\w*|rauwolscin\w*|psychotic|\bsaw\b)", re.IGNORECASE)
+
+
+def _is_multi_stim_formula(pre_txt: str, notes: str = "") -> bool:
+    """True si el pre-entreno incluye dosis >300 mg o multi-estimulantes (TeaCrine, yohimbina, DiCaffeine)."""
+    blob = f"{pre_txt} {notes}".strip()
+    return bool(HIGH_STIM_RE.search(blob))
 
 
 def _is_caffeine_intake(pre_txt: str) -> bool:
@@ -329,11 +341,13 @@ def load_athlete_profile(data_dir: Path) -> dict[str, Any]:
             "birth_date": None,
             "age_years": 25,
             "sex": "male",
+            "creatine_daily_g": 0.0,
         }
     w = _safe_num(doc.get("weight_kg"))
     h = _safe_num(doc.get("height_cm"))
     bd = str(doc.get("birth_date") or "").strip() or None
     age_fb = _safe_int(doc.get("age_years"))
+    cr = _safe_num(doc.get("creatine_daily_g"))
     sex = str(doc.get("sex") or "male").strip().lower()
     if sex not in ("male", "female"):
         sex = "male"
@@ -346,6 +360,7 @@ def load_athlete_profile(data_dir: Path) -> dict[str, Any]:
         "birth_date": bd if (bd and DATE_RE.match(bd)) else None,
         "age_years": age_calc,
         "sex": sex,
+        "creatine_daily_g": round(cr, 1) if (cr is not None and 0.0 <= cr <= 20.0) else 0.0,
     }
 
 
@@ -386,6 +401,19 @@ def save_athlete_profile(data_dir: Path, payload: dict[str, Any]) -> dict[str, A
         if not 10 <= age_years <= 110:
             raise ValueError("out_of_range_age_years")
 
+    raw_cr = payload.get("creatine_daily_g")
+    if raw_cr is None or raw_cr == "":
+        creatine_daily_g = 0.0
+    elif isinstance(raw_cr, bool):
+        raise ValueError("invalid_creatine_daily_g")
+    else:
+        try:
+            creatine_daily_g = round(float(raw_cr), 1)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("invalid_creatine_daily_g") from exc
+        if not math.isfinite(creatine_daily_g) or not 0.0 <= creatine_daily_g <= 20.0:
+            raise ValueError("out_of_range_creatine_daily_g")
+
     doc = strip_gps(
         {
             "schema": "bip6-athlete-profile-v1",
@@ -394,6 +422,7 @@ def save_athlete_profile(data_dir: Path, payload: dict[str, Any]) -> dict[str, A
             "birth_date": birth_date or None,
             "age_years": age_years,
             "sex": sex,
+            "creatine_daily_g": creatine_daily_g,
             "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         }
     )
@@ -417,9 +446,12 @@ def _build_energy_and_load(
     sex = str(profile.get("sex") or "male")
     birth_date = profile.get("birth_date")
     age_fallback = int(profile.get("age_years") or 25)
+    creatine_g = float(profile.get("creatine_daily_g") or 0.0)
     bmi = round(w / ((h / 100.0) ** 2), 1) if h > 0 else None
     prot_lo = int(round(w * 1.6))
     prot_hi = int(round(w * 2.0))
+    # Hidratacion base orientativa (~35 ml/kg + extra por retencion intracelular si toma creatina >=3 g/dia; Kreider 2017 ISSN)
+    water_goal_l = round(w * 0.035 + (0.4 if creatine_g >= 3.0 else 0.0), 1)
     # Coste energetico aproximado por paso caminando ajustado al peso (~0.040 kcal/paso a 75 kg)
     kcal_per_step = round(0.00054 * w, 4)
 
@@ -514,21 +546,49 @@ def _build_energy_and_load(
             strain_level = "info"
 
         j = d.get("journal") if isinstance(d.get("journal"), dict) else {}
+        prev_row = daily_series[idx - 1] if idx > 0 else {}
+        prev_j = prev_row.get("journal") if isinstance(prev_row.get("journal"), dict) else {}
+        stim_today = _is_multi_stim_formula(str(j.get("preworkout") or ""), str(j.get("notes") or ""))
+        stim_prev = _is_multi_stim_formula(str(prev_j.get("preworkout") or ""), str(prev_j.get("notes") or ""))
+        stim_confounder = bool((stim_today and trimp_day > 0) or (stim_prev and trimp_prev > 0))
+
+        ratio_7d = round(trimp_2d / max(1.0, trimp_7d_avg), 1) if trimp_7d_avg > 0 else None
+        if trimp_day == 0 and trimp_prev > 0:
+            plain_base = f"Hoy sin entreno aún, pero tu cuerpo sigue absorbiendo {trimp_prev} TRIMP de ayer"
+        elif trimp_day > 0 and trimp_prev > 0:
+            plain_base = f"Llevas {trimp_day} TRIMP hoy + {trimp_prev} de ayer acumulados en 48 h"
+        elif trimp_day > 0:
+            plain_base = f"Esfuerzo concentrado hoy ({trimp_day} TRIMP) tras día previo ligero"
+        else:
+            plain_base = "Sin carga cardiovascular reciente en 48 h; cuerpo fresco para entrenar"
+        ratio_txt = f" ({ratio_7d}× tu media diaria)." if ratio_7d is not None and trimp_2d > 0 else "."
+        stim_note = (
+            " ⚠ Pre-entreno multi-estimulante (cafeína alta + yohimbina/TeaCrine) elevó el pulso en sesión: parte del TRIMP refleja aceleración por estimulante además del esfuerzo muscular."
+            if stim_confounder
+            else ""
+        )
+        strain_plain = f"{plain_base}{ratio_txt}{stim_note}"
+
         kcal_in = j.get("kcal_intake")
         prot_in = j.get("protein_g")
         water_in = j.get("water_l")
         last_meal = j.get("last_meal_time") or ""
         balance_kcal = (int(kcal_in) - tdee_kcal) if isinstance(kcal_in, (int, float)) else None
+        cr_bit = (
+            f" Creatina {creatine_g:g} g/día activa (no estimulante · ISSN Kreider 2017): apunta a ≥{water_goal_l} L de agua y recuerda que añade ~0,5–1,5 kg de agua intracelular al peso."
+            if creatine_g >= 3.0
+            else ""
+        )
 
         if balance_kcal is not None:
             if balance_kcal < -500:
-                nutri_fb = f"Ingesta {int(kcal_in)} kcal ({balance_kcal} kcal vs TDEE estimado): déficit marcado en día con desgaste {trimp_day} TRIMP; vigila recuperación y proteína ({prot_lo}–{prot_hi} g)."
+                nutri_fb = f"Ingesta {int(kcal_in)} kcal ({balance_kcal} kcal vs TDEE estimado): déficit marcado en día con desgaste {trimp_day} TRIMP; vigila recuperación y proteína ({prot_lo}–{prot_hi} g).{cr_bit}"
             elif balance_kcal > 450:
-                nutri_fb = f"Ingesta {int(kcal_in)} kcal (+{balance_kcal} kcal vs TDEE estimado): superávit energético útil si buscas ganancia o recarga de glucógeno."
+                nutri_fb = f"Ingesta {int(kcal_in)} kcal (+{balance_kcal} kcal vs TDEE estimado): superávit energético útil si buscas ganancia o recarga de glucógeno.{cr_bit}"
             else:
-                nutri_fb = f"Ingesta {int(kcal_in)} kcal ({'+' if balance_kcal >= 0 else ''}{balance_kcal} kcal vs TDEE): balance energético controlado dentro del margen de error del wearable."
+                nutri_fb = f"Ingesta {int(kcal_in)} kcal ({'+' if balance_kcal >= 0 else ''}{balance_kcal} kcal vs TDEE): balance energético controlado dentro del margen de error del wearable.{cr_bit}"
         else:
-            nutri_fb = f"Registra tu alimentación en Lab y Diario (meta orientativa proteína {prot_lo}–{prot_hi} g/día) para cruzar balance energético y hora de cena contra tu sueño."
+            nutri_fb = f"Registra tu alimentación en Lab y Diario (meta orientativa proteína {prot_lo}–{prot_hi} g/día · agua ≥{water_goal_l} L).{cr_bit}"
 
         by_day[dk] = {
             "date": dk,
@@ -551,12 +611,16 @@ def _build_energy_and_load(
             "strain_pct": strain_pct,
             "strain_zone": strain_zone,
             "strain_level": strain_level,
+            "stimulant_hr_confounder": stim_confounder,
+            "strain_plain_explanation": strain_plain,
             "nutrition": {
                 "kcal_intake": kcal_in,
                 "protein_g": prot_in,
                 "water_l": water_in,
                 "last_meal_time": last_meal,
                 "balance_kcal": balance_kcal,
+                "water_goal_l": water_goal_l,
+                "creatine_daily_g": creatine_g,
                 "feedback": nutri_fb,
             },
         }
@@ -567,6 +631,7 @@ def _build_energy_and_load(
             "bmi": bmi,
             "protein_goal_lo_g": prot_lo,
             "protein_goal_hi_g": prot_hi,
+            "water_goal_l": water_goal_l,
             "kcal_per_step": kcal_per_step,
         },
         "caveat": (
@@ -1995,8 +2060,12 @@ def _build_cross_analysis(
             continue
         pre_txt = str(j.get("preworkout") or "").strip()
         pre_time = str(j.get("preworkout_time") or "").strip()
+        pre_notes = str(j.get("notes") or "").strip()
         if not TIME_HHMM_RE.match(pre_time) or not _is_caffeine_intake(pre_txt):
             continue
+        is_multi_stim = _is_multi_stim_formula(pre_txt, pre_notes)
+        has_teacrine = bool(TEACRINE_RE.search(f"{pre_txt} {pre_notes}"))
+        has_yohimbine = bool(YOHIMBINE_RE.search(f"{pre_txt} {pre_notes}"))
         try:
             d_day = date.fromisoformat(d["date"])
             hh, mm = (int(x) for x in pre_time.split(":"))
@@ -2016,12 +2085,17 @@ def _build_cross_analysis(
                 cut_high = cut_high_dt.strftime("%H:%M") + (
                     " (+1d)" if cut_high_dt.date() > intake_dt.date() else ""
                 )
-                if intake_dt.hour >= 13:
+                if is_multi_stim or intake_dt.hour >= 13:
                     prev_lvl = "warn"
                 elif intake_dt.hour >= 9:
                     prev_lvl = "info"
                 else:
                     prev_lvl = "ok"
+                extra_stim = (
+                    " Multi-estimulante (TeaCrine t½ 16,5–26,1 h potenciada por cafeína, He et al. 2017; yohimbina eleva FC): evita estimulantes por al menos 24 h."
+                    if is_multi_stim
+                    else ""
+                )
                 caffeine_alerts.append(
                     {
                         "date": d["date"],
@@ -2031,14 +2105,13 @@ def _build_cross_analysis(
                         "sleep_start_hhmm": None,
                         "gap_hours": None,
                         "preventive": True,
+                        "multi_stim": is_multi_stim,
                         "badge_label": f"Ingesta {pre_time} · corte ≥{cut_coffee} (café) / ≥{cut_high} (alto)",
                         "level": prev_lvl,
                         "threshold_note": f"Preventivo hoy: ≥8,8 h ({cut_coffee}) café ~107 mg · ≥13,2 h ({cut_high}) dosis alta ~217,5 mg",
                         "summary": (
-                            f"{d['date']} {pre_time} ({pre_txt}, asumiendo cafeína/estimulantes): "
-                            f"para evitar recorte de sueño según Gardiner et al. (2023, 24 estudios), el margen de referencia es "
-                            f"≥8,8 h (desde {cut_coffee}, café ~107 mg) y ≥13,2 h (desde {cut_high}, pre-entreno ~217,5 mg). "
-                            "Si duermes antes, vigila latencia, sueño profundo y rHR de mañana (semivida individual 2–10 h)."
+                            f"{d['date']} {pre_time} ({pre_txt}): "
+                            f"margen de referencia Gardiner et al. (2023, 24 estudios): ≥8,8 h (desde {cut_coffee}, café ~107 mg) y ≥13,2 h (desde {cut_high}, ~217,5 mg).{extra_stim}"
                         ),
                     }
                 )
@@ -2046,7 +2119,17 @@ def _build_cross_analysis(
         gap_h = round((sleep_start_dt - intake_dt).total_seconds() / 3600.0, 2)
         if gap_h < 0 or gap_h > 24:
             continue
-        if gap_h < 8.8:
+        severe_delay = 2 <= sleep_start_dt.hour < 8
+        if severe_delay and (is_multi_stim or intake_dt.hour >= 12):
+            lvl = "warn"
+            threshold_note = (
+                f"retraso severo del inicio de sueño ({sleep_start_dt.strftime('%H:%M')}): "
+                "brecha larga por insomnio/latencia, no por toma temprana"
+            )
+        elif is_multi_stim and gap_h < 16.0:
+            lvl = "warn"
+            threshold_note = "multi-estimulante (>300 mg / TeaCrine t½ 16,5–26,1 h · supera referencia 217,5 mg)"
+        elif gap_h < 8.8:
             lvl = "warn"
             threshold_note = "< 8,8 h (referencia café ~107 mg)"
         elif gap_h < 13.2:
@@ -2055,6 +2138,15 @@ def _build_cross_analysis(
         else:
             lvl = "ok"
             threshold_note = "≥ 13,2 h (ventana amplia)"
+
+        carry_parts: list[str] = []
+        if has_teacrine:
+            carry_parts.append(
+                "He et al. (2017, J. Caffeine Res.): la cafeína aumenta la exposición sistémica (AUC/Cmax) de TeaCrine (t½ 16,5–26,1 h); posibles restos activos al día siguiente → evita estimulantes hoy."
+            )
+        if has_yohimbine:
+            carry_parts.append("Yohimbina/rauwolscina eleva tono simpático y FC durante el esfuerzo.")
+        carry_txt = (" " + " ".join(carry_parts)) if carry_parts else ""
 
         caffeine_alerts.append(
             {
@@ -2065,13 +2157,19 @@ def _build_cross_analysis(
                 "sleep_start_hhmm": sleep_start_dt.strftime("%H:%M"),
                 "gap_hours": gap_h,
                 "preventive": False,
-                "badge_label": f"{gap_h:.1f} h antes de dormir",
+                "multi_stim": is_multi_stim,
+                "severe_sleep_delay": severe_delay,
+                "badge_label": (
+                    f"Sueño tardío {sleep_start_dt.strftime('%H:%M')} ({gap_h:.1f} h tras multi-est.)"
+                    if (severe_delay and is_multi_stim)
+                    else f"{gap_h:.1f} h antes de dormir"
+                ),
                 "level": lvl,
                 "threshold_note": threshold_note,
                 "summary": (
-                    f"{d['date']} {pre_time} ({pre_txt}, asumiendo cafeína/estimulantes) → sueño {sleep_start_dt.strftime('%H:%M')} "
-                    f"(brecha {gap_h:.1f} h · {threshold_note}). Meta-análisis Gardiner 2023 (24 estudios): "
-                    "efecto promedio −45 min sueño total, −11,4 min profundo, −7 % eficiencia; semivida individual varía 2–10 h."
+                    f"{d['date']} {pre_time} ({pre_txt}) → sueño {sleep_start_dt.strftime('%H:%M')} "
+                    f"(brecha {gap_h:.1f} h · {threshold_note}). Gardiner 2023 (24 estudios): "
+                    f"efecto promedio −45 min sueño total, −11,4 min profundo, −7 % eficiencia.{carry_txt}"
                 ),
             }
         )

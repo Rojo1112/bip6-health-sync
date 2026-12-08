@@ -1566,9 +1566,11 @@ function renderEnergyAndLoad(data) {
   const baseSum = document.getElementById("athlete-base-summary");
   if (baseSum) {
     const bmiTxt = prof.bmi ? ` · IMC ${prof.bmi}` : "";
+    const crTxt = prof.creatine_daily_g >= 1 ? ` · Creatina ${prof.creatine_daily_g} g/día` : "";
+    const wTxt = prof.water_goal_l ? ` · Agua ≥${prof.water_goal_l} L` : "";
     baseSum.textContent = `Biometría base local: ${prof.weight_kg ?? "—"} kg · ${prof.height_cm ?? "—"} cm · ${
       d?.age_years ?? prof.age_years ?? "—"
-    } años${bmiTxt} · Meta proteína ${prof.protein_goal_lo_g ?? "—"}–${prof.protein_goal_hi_g ?? "—"} g/día`;
+    } años${bmiTxt}${crTxt} · Proteína ${prof.protein_goal_lo_g ?? "—"}–${prof.protein_goal_hi_g ?? "—"} g${wTxt}`;
   }
 
   // Sincronizar inputs del editor local de biometria base (solo si no tiene foco)
@@ -1578,6 +1580,7 @@ function renderEnergyAndLoad(data) {
     if (prof.height_cm != null) apForm.elements.height_cm.value = prof.height_cm;
     if (prof.birth_date) apForm.elements.birth_date.value = prof.birth_date;
     if (prof.sex) apForm.elements.sex.value = prof.sex;
+    if (apForm.elements.creatine_daily_g) apForm.elements.creatine_daily_g.value = prof.creatine_daily_g ?? 0;
   }
 
   const caveatEl = document.getElementById("tdee-caveat-text");
@@ -1613,6 +1616,8 @@ function renderEnergyAndLoad(data) {
   if (dialSub) {
     dialSub.textContent = `Hoy ${d.trimp_day} + ayer ${d.trimp_prev} TRIMP · media diaria 7d: ${d.trimp_7d_avg} TRIMP`;
   }
+  const dialPlain = document.getElementById("dial-plain-note");
+  if (dialPlain) dialPlain.textContent = d.strain_plain_explanation || "";
   if (dialChip) {
     dialChip.textContent = d.strain_zone || "—";
     dialChip.className = `obs-chip ${
@@ -1720,6 +1725,8 @@ function initAthleteProfileForm() {
         height_cm: Number(form.elements.height_cm.value),
         birth_date: form.elements.birth_date.value.trim(),
         sex: form.elements.sex.value,
+        creatine_daily_g:
+          form.elements.creatine_daily_g?.value === "" ? 0 : Number(form.elements.creatine_daily_g?.value || 0),
       };
       const resp = await fetch("/api/athlete-profile", {
         method: "POST",

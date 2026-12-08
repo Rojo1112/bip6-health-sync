@@ -1889,9 +1889,18 @@ h3 {
 
 .obs-dial-sub {
   margin: 0.35rem 0 0;
-  font-size: 0.8rem;
+  font-size: 0.78rem;
   color: var(--muted);
   text-align: center;
+}
+
+.obs-dial-plain {
+  margin: 0.5rem 0 0;
+  font-size: 0.81rem;
+  line-height: 1.48;
+  color: color-mix(in srgb, var(--text) 88%, var(--muted));
+  text-align: center;
+  max-width: 44ch;
 }
 
 .obs-nutri-inline {
@@ -2014,7 +2023,7 @@ h3 {
 
 .obs-athlete-fields {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 0.6rem;
 }
 

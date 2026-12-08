@@ -21,9 +21,11 @@ if str(ROOT) not in sys.path:
 from common_utils import GPS_BLOCKED_KEYS  # noqa: E402
 from dashboard.algorithms import _calc_pahr_decoupling, _load_stream_map  # noqa: E402
 from dashboard.metrics import (  # noqa: E402
+    _classify_stimulant_formula,
     _is_caffeine_intake,
     _merge_day_watch_payload,
     build_overview,
+    compute_data_version,
     load_activity_detail,
     save_athlete_profile,
     save_journal_entry,
@@ -488,37 +490,45 @@ class DashboardMetricsTests(unittest.TestCase):
             self.assertIn("(+1d)", caf_pm[0]["badge_label"])
 
     def test_daily_sync_merges_without_collisions_or_null_overwrite(self) -> None:
-        # 1) Intervals merge_by_id conserva campos ya medidos si el re-sync trae None
-        existing = [{"id": "2025-05-04", "hrv": 87.0, "restingHR": 57, "steps": 4500}]
-        incoming = [{"id": "2025-05-04", "hrv": None, "restingHR": 56, "steps": 5100}]
+        # 1) Intervals merge_by_id conserva campos ya medidos si el re-sync trae None, "" o 0 temporal
+        existing = [{"id": "2025-05-04", "hrv": 87.0, "restingHR": 57, "steps": 4500, "sleepSecs": 27000}]
+        incoming = [{"id": "2025-05-04", "hrv": None, "restingHR": 56, "steps": 0, "sleepSecs": 0}]
         merged = merge_by_id(existing, incoming, sort_key="id")
         self.assertEqual(len(merged), 1)
         self.assertEqual(merged[0]["hrv"], 87.0)
         self.assertEqual(merged[0]["restingHR"], 56)
-        self.assertEqual(merged[0]["steps"], 5100)
+        self.assertEqual(merged[0]["steps"], 4500)
+        self.assertEqual(merged[0]["sleepSecs"], 27000)
 
-        # 2) _merge_day_watch_payload conserva sleep.stages y serie HR mas larga del mismo dia
+        # 2) _merge_day_watch_payload conserva sleep.stages, sleep.info y serie HR mas larga del mismo dia
         am_snap = {
             "sleep": {"info": {"totalTime": 450}, "stages": [{"model": 4, "start": 10, "stop": 90}]},
             "heart_rate": {"today": [60] * 400, "last": 64},
             "daily": {"steps": 1200, "calories": 150, "battery": 90},
         }
         pm_snap = {
-            "sleep": {"info": None, "stages": []},
+            "sleep": {"info": None, "stages": [{"model": 4, "start": 10, "stop": 90}]},
             "heart_rate": {"today": [62] * 300, "last": 88},
             "daily": {"steps": 4600, "calories": 600, "battery": 85},
         }
         day_merged = _merge_day_watch_payload(am_snap, pm_snap)
         self.assertEqual(len(day_merged["sleep"]["stages"]), 1)
+        self.assertEqual(day_merged["sleep"]["info"], {"totalTime": 450})
         self.assertEqual(len(day_merged["heart_rate"]["today"]), 400)
         self.assertEqual(day_merged["heart_rate"]["last"], 88)
         self.assertEqual(day_merged["daily"]["steps"], 4600)
         self.assertEqual(day_merged["daily"]["battery"], 85)
 
     def test_multi_stim_late_sleep_alert_and_daily_creatine(self) -> None:
+        # Typos y clasificacion de Psychotic SAW vs generico
+        self.assertTrue(_classify_stimulant_formula("Psycotich SAW 1/2 scoop")["is_psychotic_saw"])
+        self.assertTrue(_classify_stimulant_formula("Psycotich SAW 1/2 scoop")["half_scoop"])
+        self.assertFalse(_classify_stimulant_formula("Psychotic generico sin nombre")["is_psychotic_saw"])
+
         with tempfile.TemporaryDirectory() as tmp:
             ddir = Path(tmp)
             _build_synthetic_data_dir(ddir)
+            v_before = compute_data_version(ddir)
             save_athlete_profile(
                 ddir,
                 {
@@ -529,26 +539,48 @@ class DashboardMetricsTests(unittest.TestCase):
                     "creatine_daily_g": 5.0,
                 },
             )
-            # Registrar formula multi-estimulante a las 15:00 el 2025-05-03 (noche 2025-05-04 con sueno tardio)
+            self.assertNotEqual(v_before, compute_data_version(ddir))
+            # Registrar formula multi-estimulante + RPE + creatina el 2025-05-03
             save_journal_entry(
                 ddir,
                 {
                     "date": "2025-05-03",
                     "preworkout": "Psychotic SAW (350mg cafeina + TeaCrine + yohimbina)",
                     "preworkout_time": "15:00",
+                    "rpe": 8,
+                    "creatine_taken": True,
                 },
             )
             ov = build_overview(ddir)
             el = ov["energy_and_load"]
             self.assertEqual(el["athlete_profile"]["creatine_daily_g"], 5.0)
             self.assertGreaterEqual(el["athlete_profile"]["water_goal_l"], 3.0)
-            self.assertTrue(el["by_day"]["2025-05-04"]["stimulant_hr_confounder"])
-            self.assertIn("multi-estimulante", el["by_day"]["2025-05-04"]["strain_plain_explanation"].lower())
+            self.assertEqual(el["athlete_profile"]["kcal_per_step"], round(0.00040 * 80.0, 4))
+            d3 = el["by_day"]["2025-05-03"]
+            d4 = el["by_day"]["2025-05-04"]
+            self.assertEqual(d3["srpe_au"], 240)  # 30 min run * RPE 8
+            self.assertIsNotNone(d3["eat_stim_warning"])
+            self.assertEqual(d3["steps_in_workouts_est"], 5040)  # 30 min * (84*2 spm) usando cadence_spm real
+            self.assertTrue(d4["stimulant_hr_confounder"])
+            self.assertIn("ewma", d4["strain_plain_explanation"].lower())
             caf = ov["cross_analysis"]["caffeine_alerts"]
             self.assertEqual(len(caf), 1)
             self.assertEqual(caf[0]["level"], "warn")
             self.assertTrue(caf[0]["multi_stim"])
             self.assertIn("He et al. (2017", caf[0]["summary"])
+            self.assertIn("proprietary blend", caf[0]["summary"].lower())
+            # EWMA bias-corrected: dia de descanso tras sesiones previas no debe quedar clavado en Pico agudo (>1.5x)
+            self.assertIsNotNone(d4["ewma_ratio"])
+            self.assertLess(d4["ewma_ratio"], 1.5)
+            # Sin formato "+None" y sin doble penalizacion -8 en dia posterior a multi-estimulante
+            ev4 = ov["executive_verdict"]["by_day"]["2025-05-04"]
+            self.assertNotIn("+None", ev4["formula_note"])
+            self.assertNotIn("+-", ev4["formula_note"])
+            self.assertIn("inflado por multi-estimulante (−4)", ev4["formula_note"])
+            load_ins4 = next(x for x in ev4["insights"] if x["id"] == "load")
+            self.assertIn("multi-estimulante", load_ins4["why"].lower())
+            for ins in ev4["insights"]:
+                self.assertNotIn("+None", ins["why"])
 
 
 class DashboardServerSecurityTests(unittest.TestCase):

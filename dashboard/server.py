@@ -374,7 +374,7 @@ def make_handler(
                     except ValueError as exc:
                         self._send_json(400, {"error": str(exc)})
                         return
-                self._send_json(200, {"ok": True, "profile": profile})
+                self._send_json(200, {"ok": True, "profile": profile, "version": compute_data_version(data_dir)})
                 return
 
             if path == "/api/journal":

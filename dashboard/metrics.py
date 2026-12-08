@@ -34,21 +34,42 @@ NON_STIM_SUPP_RE = re.compile(
     re.IGNORECASE,
 )
 STIM_POS_RE = re.compile(
-    r"\b(?:cafe[ií]na|caf[eé]|espresso|tinto|pre[\s-]?entreno|preworkout|red\s*bull|monster|guaran[aá]|energizante|t[eé]\s+(?:verde|negro)|mate|psychotic|saw|teacrin\w*|theacrin\w*|yohimbin\w*|rauwolscin\w*)\b",
+    r"\b(?:cafe[ií]na|caf[eé]|espresso|tinto|pre[\s-]?entreno|preworkout|red\s*bull|monster|guaran[aá]|energizante|t[eé]\s+(?:verde|negro)|mate|psyc[ho]*t[hi]*c|saw|teacrin\w*|theacrin\w*|yohimbin\w*|rauwolscin\w*)\b",
+    re.IGNORECASE,
+)
+PSYCHOTIC_SAW_RE = re.compile(
+    r"(?:psyc[ho]*t[hi]*c[^\n]{0,20}\bsaw\b|\bsaw\b[^\n]{0,20}psyc[ho]*t[hi]*c|\binsane\s+labz\b[^\n]{0,20}\bsaw\b)",
     re.IGNORECASE,
 )
 HIGH_STIM_RE = re.compile(
-    r"(?:psychotic|\bsaw\b|teacrin\w*|theacrin\w*|yohimbin\w*|rauwolscin\w*|dicaffeine|di[\s-]?caffeine|dmha|3[5-9]\d\s*mg|4\d\d\s*mg)",
+    r"(?:teacrin\w*|theacrin\w*|yohimbin\w*|rauwolscin\w*|dicaffeine|di[\s-]?caffeine|dmha|3[5-9]\d\s*mg|4\d\d\s*mg)",
     re.IGNORECASE,
 )
-TEACRINE_RE = re.compile(r"(?:teacrin\w*|theacrin\w*|psychotic|\bsaw\b)", re.IGNORECASE)
-YOHIMBINE_RE = re.compile(r"(?:yohimbin\w*|rauwolscin\w*|psychotic|\bsaw\b)", re.IGNORECASE)
+TEACRINE_RE = re.compile(r"(?:teacrin\w*|theacrin\w*)", re.IGNORECASE)
+YOHIMBINE_RE = re.compile(r"(?:yohimbin\w*|rauwolscin\w*)", re.IGNORECASE)
+HALF_SCOOP_RE = re.compile(r"(?:1/2|½|\b0[.,]5\b|\bmedi[oa]\s+scoop\b|\bhalf\s+scoop\b)", re.IGNORECASE)
+
+
+def _classify_stimulant_formula(pre_txt: str, notes: str = "") -> dict[str, bool]:
+    """Clasifica si el pre-entreno es Psychotic SAW o multi-estimulante de alta potencia."""
+    blob = f"{pre_txt} {notes}".strip()
+    is_saw = bool(PSYCHOTIC_SAW_RE.search(blob))
+    has_teacrine = is_saw or bool(TEACRINE_RE.search(blob))
+    has_yohimbine = is_saw or bool(YOHIMBINE_RE.search(blob))
+    is_multi = is_saw or bool(HIGH_STIM_RE.search(blob))
+    half_scoop = bool(HALF_SCOOP_RE.search(blob))
+    return {
+        "is_multi_stim": is_multi,
+        "is_psychotic_saw": is_saw,
+        "has_teacrine": has_teacrine,
+        "has_yohimbine": has_yohimbine,
+        "half_scoop": half_scoop,
+    }
 
 
 def _is_multi_stim_formula(pre_txt: str, notes: str = "") -> bool:
     """True si el pre-entreno incluye dosis >300 mg o multi-estimulantes (TeaCrine, yohimbina, DiCaffeine)."""
-    blob = f"{pre_txt} {notes}".strip()
-    return bool(HIGH_STIM_RE.search(blob))
+    return _classify_stimulant_formula(pre_txt, notes)["is_multi_stim"]
 
 
 def _is_caffeine_intake(pre_txt: str) -> bool:
@@ -122,14 +143,13 @@ def _merge_day_watch_payload(prev: dict[str, Any] | None, inc: dict[str, Any]) -
             prev_sl = prev["sleep"]
             prev_stages = prev_sl.get("stages") if isinstance(prev_sl.get("stages"), list) else []
             new_stages = v.get("stages") if isinstance(v.get("stages"), list) else []
-            if len(new_stages) < len(prev_stages):
-                merged_sl = dict(v)
+            merged_sl = dict(prev_sl)
+            merged_sl.update({sk: sv for sk, sv in v.items() if sv is not None})
+            if len(prev_stages) > len(new_stages):
                 merged_sl["stages"] = prev_stages
-                if not merged_sl.get("info") and prev_sl.get("info"):
-                    merged_sl["info"] = prev_sl["info"]
-                out["sleep"] = merged_sl
-            else:
-                out["sleep"] = v
+            if not v.get("info") and prev_sl.get("info"):
+                merged_sl["info"] = prev_sl["info"]
+            out["sleep"] = merged_sl
         elif k == "heart_rate" and isinstance(v, dict) and isinstance(prev.get("heart_rate"), dict):
             prev_hr = prev["heart_rate"]
             prev_td = prev_hr.get("today") if isinstance(prev_hr.get("today"), list) else []
@@ -177,6 +197,7 @@ def compute_data_version(data_dir: Path) -> str:
         "intervals_wellness.json",
         "intervals_activities.json",
         "journal.json",
+        "athlete_profile.json",
         "agent_audit.json",
     ):
         p = data_dir / name
@@ -272,6 +293,13 @@ def save_journal_entry(data_dir: Path, payload: dict[str, Any]) -> dict[str, Any
     last_meal_time = str(payload.get("last_meal_time") or "").strip()
     if last_meal_time and not TIME_HHMM_RE.match(last_meal_time):
         raise ValueError("invalid_last_meal_time")
+    raw_cr_taken = payload.get("creatine_taken")
+    if raw_cr_taken is None or raw_cr_taken == "":
+        creatine_taken: bool | None = None
+    elif isinstance(raw_cr_taken, bool):
+        creatine_taken = raw_cr_taken
+    else:
+        raise ValueError("invalid_creatine_taken")
 
     entries = load_journal(data_dir)
     if (
@@ -284,6 +312,7 @@ def save_journal_entry(data_dir: Path, payload: dict[str, Any]) -> dict[str, Any
         and protein_g is None
         and water_l is None
         and not last_meal_time
+        and creatine_taken is None
     ):
         entries.pop(raw_date, None)
         saved_entry: dict[str, Any] | None = None
@@ -300,6 +329,7 @@ def save_journal_entry(data_dir: Path, payload: dict[str, Any]) -> dict[str, Any
                 "protein_g": int(round(protein_g)) if protein_g is not None else None,
                 "water_l": water_l,
                 "last_meal_time": last_meal_time,
+                "creatine_taken": creatine_taken,
                 "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
             }
         )
@@ -440,7 +470,7 @@ def _build_energy_and_load(
     algorithm_audit: dict[str, Any],
     profile: dict[str, Any],
 ) -> dict[str, Any]:
-    """Calcula TDEE diario transparente (BMR Mifflin-St Jeor + NEAT pasos sin doble conteo + EAT sesiones) y perilla de desgaste."""
+    """Calcula EWMA aguda/cronica (Williams 2017), sRPE (Foster 2001) y TDEE neto (Mifflin-St Jeor + NEAT neto + EAT)."""
     w = float(profile.get("weight_kg") or 75.0)
     h = float(profile.get("height_cm") or 175.0)
     sex = str(profile.get("sex") or "male")
@@ -450,10 +480,10 @@ def _build_energy_and_load(
     bmi = round(w / ((h / 100.0) ** 2), 1) if h > 0 else None
     prot_lo = int(round(w * 1.6))
     prot_hi = int(round(w * 2.0))
-    # Hidratacion base orientativa (~35 ml/kg + extra por retencion intracelular si toma creatina >=3 g/dia; Kreider 2017 ISSN)
+    # Hidratacion orientativa (~35 ml/kg + 0,4 L extra con creatina >=3 g/dia; Kreider 2017 ISSN)
     water_goal_l = round(w * 0.035 + (0.4 if creatine_g >= 3.0 else 0.0), 1)
-    # Coste energetico aproximado por paso caminando ajustado al peso (~0.040 kcal/paso a 75 kg)
-    kcal_per_step = round(0.00054 * w, 4)
+    # Coste NETO por paso caminando (Hall et al. 2004 / Loftin et al. 2010: ~0,00040 kcal/kg/paso; BMR ya cubre 24 h)
+    kcal_per_step = round(0.00040 * w, 4)
 
     load_algo = next((a for a in (algorithm_audit.get("algorithms") or []) if a.get("id") == "load"), {})
     cmp_by_id = {str(x["id"]): x for x in (load_algo.get("activities") or []) if x.get("id")}
@@ -464,11 +494,18 @@ def _build_energy_and_load(
         if ad:
             acts_by_day.setdefault(ad, []).append(a)
 
-    # TRIMP diario para calcular media 7d y perilla de desgaste
+    # TRIMP diario y calendario continuo (sin saltos por dias faltantes) para EWMA 7d/28d (Williams et al. 2017, BJSM)
     trimp_by_day: dict[str, float] = {}
+    parsed_dates: list[date] = []
+    daily_by_date: dict[str, dict[str, Any]] = {}
     for d in daily_series:
         dk = d.get("date")
         if not dk:
+            continue
+        daily_by_date[dk] = d
+        try:
+            parsed_dates.append(date.fromisoformat(dk))
+        except ValueError:
             continue
         t_sum = 0.0
         for a in acts_by_day.get(dk, []):
@@ -477,12 +514,56 @@ def _build_energy_and_load(
             t_sum += float(b_val) if isinstance(b_val, (int, float)) else float(a.get("trimp") or a.get("load") or 0.0)
         trimp_by_day[dk] = round(t_sum, 1)
 
+    lam_a = 2.0 / (7.0 + 1.0)   # 0.25
+    lam_c = 2.0 / (28.0 + 1.0)  # ~0.06897
+    ewma_by_day: dict[str, dict[str, Any]] = {}
+    if parsed_dates:
+        d_cur = min(parsed_dates)
+        d_end = max(parsed_dates)
+        e_a = 0.0
+        e_c = 0.0
+        t_n = 0
+        while d_cur <= d_end:
+            dk = d_cur.isoformat()
+            t_val = trimp_by_day.get(dk, 0.0)
+            if t_n == 0 and t_val <= 0.0:
+                ewma_by_day[dk] = {
+                    "acute": 0.0,
+                    "chronic": 0.0,
+                    "ratio": None,
+                    "cal_days": 0,
+                }
+            else:
+                t_n += 1
+                e_a = t_val * lam_a + (1.0 - lam_a) * e_a
+                e_c = t_val * lam_c + (1.0 - lam_c) * e_c
+                # Normalizacion de sesgo de inicializacion en cero: E_hat = E_t / (1 - (1 - lambda)^t)
+                a_hat = e_a / (1.0 - (1.0 - lam_a) ** t_n)
+                c_hat = e_c / (1.0 - (1.0 - lam_c) ** t_n)
+                ratio = round(a_hat / c_hat, 2) if c_hat >= 5.0 else None
+                ewma_by_day[dk] = {
+                    "acute": round(a_hat, 1),
+                    "chronic": round(c_hat, 1),
+                    "ratio": ratio,
+                    "cal_days": t_n,
+                }
+            d_cur += timedelta(days=1)
+
     recent_7_trimps = [trimp_by_day.get(d["date"], 0.0) for d in daily_series[-7:] if d.get("date")]
     trimp_7d_avg = round(sum(recent_7_trimps) / len(recent_7_trimps), 1) if recent_7_trimps else 0.0
 
+    # Rangos MET del Compendium 2024 (Herrmann/Ainsworth 2024) para referencia cuando un estimulante infla kcal del reloj
+    met_ranges: dict[str, tuple[float, float]] = {
+        "WeightTraining": (3.5, 6.0),
+        "Walk": (2.8, 3.8),
+        "Hike": (4.5, 6.5),
+        "Run": (7.0, 10.5),
+        "VirtualRun": (6.5, 9.5),
+        "Swim": (5.5, 8.5),
+    }
+
     by_day: dict[str, dict[str, Any]] = {}
-    dates_ordered = [d["date"] for d in daily_series if d.get("date")]
-    for idx, d in enumerate(daily_series):
+    for d in daily_series:
         dk = d.get("date")
         if not dk:
             continue
@@ -496,17 +577,32 @@ def _build_energy_and_load(
         day_acts = acts_by_day.get(dk, [])
         eat_sessions: list[dict[str, Any]] = []
         eat_kcal = 0
+        eat_met_lo = 0.0
+        eat_met_hi = 0.0
         steps_in_workouts_est = 0
+        total_workout_min = 0.0
+        has_strength_today = False
         for a in day_acts:
             cals = int(round(float(a.get("calories") or 0)))
             eat_kcal += cals
             dur_s = int(a.get("duration_s") or 0)
+            dur_h = dur_s / 3600.0
+            total_workout_min += dur_s / 60.0
             atype = str(a.get("type") or "Workout")
-            # Evitar doble conteo de pasos en sesiones de trote o caminata
+            if atype == "WeightTraining":
+                has_strength_today = True
+            mlo, mhi = met_ranges.get(atype, (3.5, 6.0))
+            # Coste neto aproximado Compendium 2024: (MET - 1) * peso_kg * horas
+            eat_met_lo += max(0.0, (mlo - 1.0) * w * dur_h)
+            eat_met_hi += max(0.0, (mhi - 1.0) * w * dur_h)
+
+            # Evitar doble conteo de pasos en sesiones de trote o caminata usando cadence_spm real (ya x2)
             if atype in ("Run", "VirtualRun", "Walk", "Hike"):
-                cad = _safe_num(a.get("cadence_avg"))
-                # Intervals suele reportar cadencia por pierna (~80 spm) o total (~160 spm)
-                spm_total = (cad * 2.0 if (cad and cad < 120) else cad) or (155.0 if "Run" in atype else 105.0)
+                cad_spm = _safe_num(a.get("cadence_spm"))
+                if cad_spm is None:
+                    raw_c = _safe_num(a.get("cadence_avg"))
+                    cad_spm = (raw_c * 2.0 if (raw_c and raw_c < 120) else raw_c)
+                spm_total = cad_spm or (155.0 if "Run" in atype else 105.0)
                 steps_in_workouts_est += int(round((dur_s / 60.0) * spm_total))
             eat_sessions.append(
                 {
@@ -527,68 +623,129 @@ def _build_energy_and_load(
         tdee_high = int(round(tdee_kcal * 1.15))
 
         trimp_day = trimp_by_day.get(dk, 0.0)
-        prev_dk = dates_ordered[idx - 1] if idx > 0 else None
-        trimp_prev = trimp_by_day.get(prev_dk, 0.0) if prev_dk else 0.0
+        prev_cal_str = (ref_d - timedelta(days=1)).isoformat()
+        trimp_prev = trimp_by_day.get(prev_cal_str, 0.0)
         trimp_2d = round(trimp_day + trimp_prev, 1)
-        # Escala de perilla: 140 TRIMP acumulados en 48h = 100% desgaste agudo
-        strain_pct = max(0, min(100, int(round((trimp_2d / 140.0) * 100.0))))
-        if strain_pct >= 80:
-            strain_zone = "Sobrecarga aguda"
-            strain_level = "alert"
-        elif strain_pct >= 55:
-            strain_zone = "Carga alta"
-            strain_level = "warn"
-        elif strain_pct >= 25:
-            strain_zone = "Estímulo productivo"
-            strain_level = "ok"
+
+        ew = ewma_by_day.get(dk) or {"acute": trimp_day, "chronic": trimp_day, "ratio": None, "cal_days": 1}
+        ew_acute = float(ew["acute"])
+        ew_chronic = float(ew["chronic"])
+        ew_ratio = ew["ratio"]
+        ew_mature = int(ew["cal_days"]) >= 28
+
+        # Mapeo visual de perilla sobre EWMA aguda/cronica (Williams 2017): 1.0 -> 50%, 1.5 -> 75%, >=2.0 -> 100%
+        if ew_ratio is not None:
+            strain_pct = max(0, min(100, int(round((ew_ratio / 2.0) * 100.0))))
         else:
-            strain_zone = "Descarga / reposo"
-            strain_level = "info"
+            strain_pct = max(0, min(100, int(round((ew_acute / 60.0) * 100.0))))
+
+        if ew_ratio is not None:
+            if ew_ratio >= 1.5:
+                strain_zone = "Pico agudo (arranque)" if not ew_mature else "Pico agudo EWMA"
+                strain_level = "alert"
+            elif ew_ratio >= 1.2:
+                strain_zone = "Carga alta"
+                strain_level = "warn"
+            elif ew_ratio >= 0.8:
+                strain_zone = "Zona productiva"
+                strain_level = "ok"
+            else:
+                strain_zone = "Descarga / reposo"
+                strain_level = "info"
+        else:
+            if strain_pct >= 78:
+                strain_zone = "Pico agudo (arranque)"
+                strain_level = "alert"
+            elif strain_pct >= 58:
+                strain_zone = "Carga alta"
+                strain_level = "warn"
+            elif strain_pct >= 28:
+                strain_zone = "Zona productiva"
+                strain_level = "ok"
+            else:
+                strain_zone = "Descarga / reposo"
+                strain_level = "info"
 
         j = d.get("journal") if isinstance(d.get("journal"), dict) else {}
-        prev_row = daily_series[idx - 1] if idx > 0 else {}
+        prev_row = daily_by_date.get(prev_cal_str, {})
         prev_j = prev_row.get("journal") if isinstance(prev_row.get("journal"), dict) else {}
-        stim_today = _is_multi_stim_formula(str(j.get("preworkout") or ""), str(j.get("notes") or ""))
-        stim_prev = _is_multi_stim_formula(str(prev_j.get("preworkout") or ""), str(prev_j.get("notes") or ""))
+        stim_info_today = _classify_stimulant_formula(str(j.get("preworkout") or ""), str(j.get("notes") or ""))
+        stim_info_prev = _classify_stimulant_formula(str(prev_j.get("preworkout") or ""), str(prev_j.get("notes") or ""))
+        stim_today = stim_info_today["is_multi_stim"]
+        stim_prev = stim_info_prev["is_multi_stim"]
         stim_confounder = bool((stim_today and trimp_day > 0) or (stim_prev and trimp_prev > 0))
 
-        ratio_7d = round(trimp_2d / max(1.0, trimp_7d_avg), 1) if trimp_7d_avg > 0 else None
+        # Pista primaria sRPE = minutos x RPE (Foster 2001 / Scott 2016) para fuerza o dias con estimulante
+        rpe_val = j.get("rpe")
+        srpe_au = int(round(total_workout_min * float(rpe_val))) if (isinstance(rpe_val, (int, float)) and total_workout_min > 0) else None
+        srpe_recommended = bool((has_strength_today or stim_today) and total_workout_min > 0)
+
+        ew_tag = (
+            f"EWMA aguda {ew_acute} vs crónica {ew_chronic} (ratio {ew_ratio}×"
+            + ("" if ew_mature else f"; arranque frío n={ew['cal_days']}<28 d")
+            + ")"
+            if ew_ratio is not None
+            else f"EWMA aguda {ew_acute} TRIMP (arranque frío n={ew['cal_days']}<28 d)"
+        )
         if trimp_day == 0 and trimp_prev > 0:
-            plain_base = f"Hoy sin entreno aún, pero tu cuerpo sigue absorbiendo {trimp_prev} TRIMP de ayer"
+            plain_base = f"Hoy sin entreno aún; sigues asimilando {trimp_prev} TRIMP de ayer ({ew_tag})."
         elif trimp_day > 0 and trimp_prev > 0:
-            plain_base = f"Llevas {trimp_day} TRIMP hoy + {trimp_prev} de ayer acumulados en 48 h"
+            plain_base = f"Llevas {trimp_day} TRIMP hoy + {trimp_prev} de ayer ({ew_tag})."
         elif trimp_day > 0:
-            plain_base = f"Esfuerzo concentrado hoy ({trimp_day} TRIMP) tras día previo ligero"
+            plain_base = f"Carga hoy: {trimp_day} TRIMP ({ew_tag})."
         else:
-            plain_base = "Sin carga cardiovascular reciente en 48 h; cuerpo fresco para entrenar"
-        ratio_txt = f" ({ratio_7d}× tu media diaria)." if ratio_7d is not None and trimp_2d > 0 else "."
+            plain_base = f"Sin carga cardiovascular reciente en 48 h ({ew_tag})."
+
+        srpe_note = (
+            f" Carga subjetiva sRPE (Foster 2001): {srpe_au} UA ({int(round(total_workout_min))} min × RPE {rpe_val})."
+            if srpe_au is not None
+            else (
+                " Registra RPE (1–10) para calcular sRPE (más fiable que FC en pesas o con estimulantes; Foster 2001 / Scott 2016)."
+                if srpe_recommended
+                else ""
+            )
+        )
         stim_note = (
-            " ⚠ Pre-entreno multi-estimulante (cafeína alta + yohimbina/TeaCrine) elevó el pulso en sesión: parte del TRIMP refleja aceleración por estimulante además del esfuerzo muscular."
+            " ⚠ Multi-estimulante (cafeína alta + yohimbina/TeaCrine; Barnes 2022 / He 2017) infló el pulso y las kcal* del reloj."
             if stim_confounder
             else ""
         )
-        strain_plain = f"{plain_base}{ratio_txt}{stim_note}"
+        strain_plain = f"{plain_base}{srpe_note}{stim_note}"
 
         kcal_in = j.get("kcal_intake")
         prot_in = j.get("protein_g")
         water_in = j.get("water_l")
         last_meal = j.get("last_meal_time") or ""
+        creatine_taken_today = j.get("creatine_taken")
         balance_kcal = (int(kcal_in) - tdee_kcal) if isinstance(kcal_in, (int, float)) else None
-        cr_bit = (
-            f" Creatina {creatine_g:g} g/día activa (no estimulante · ISSN Kreider 2017): apunta a ≥{water_goal_l} L de agua y recuerda que añade ~0,5–1,5 kg de agua intracelular al peso."
-            if creatine_g >= 3.0
-            else ""
+
+        cr_bit = ""
+        if creatine_g >= 3.0:
+            sep_bit = (
+                " Separa la toma de creatina varias horas del pre-entreno alto en cafeína (Elosegui 2022)."
+                if stim_today or _is_caffeine_intake(str(j.get("preworkout") or ""))
+                else ""
+            )
+            cr_bit = (
+                f" Creatina basal {creatine_g:g} g/día (Kreider 2017 ISSN): no es estimulante ni otorga bono automático de recuperación "
+                f"(Northeast & Clifford 2021; Doma 2022); apunta a ≥{water_goal_l} L de agua (+0,5–1,5 kg agua intracelular).{sep_bit}"
+            )
+
+        eat_stim_warning = (
+            f"⚠ Reloj reporta {eat_kcal} kcal*, posiblemente infladas por estimulante; referencia Compendium 2024 (MET neto): ~{int(round(eat_met_lo))}–{int(round(eat_met_hi))} kcal."
+            if stim_today and eat_kcal > 0
+            else None
         )
 
         if balance_kcal is not None:
             if balance_kcal < -500:
-                nutri_fb = f"Ingesta {int(kcal_in)} kcal ({balance_kcal} kcal vs TDEE estimado): déficit marcado en día con desgaste {trimp_day} TRIMP; vigila recuperación y proteína ({prot_lo}–{prot_hi} g).{cr_bit}"
+                nutri_fb = f"Ingesta {int(kcal_in)} kcal ({balance_kcal} kcal vs TDEE estimado): déficit marcado; vigila proteína ({prot_lo}–{prot_hi} g).{cr_bit}"
             elif balance_kcal > 450:
-                nutri_fb = f"Ingesta {int(kcal_in)} kcal (+{balance_kcal} kcal vs TDEE estimado): superávit energético útil si buscas ganancia o recarga de glucógeno.{cr_bit}"
+                nutri_fb = f"Ingesta {int(kcal_in)} kcal (+{balance_kcal} kcal vs TDEE estimado): superávit energético.{cr_bit}"
             else:
-                nutri_fb = f"Ingesta {int(kcal_in)} kcal ({'+' if balance_kcal >= 0 else ''}{balance_kcal} kcal vs TDEE): balance energético controlado dentro del margen de error del wearable.{cr_bit}"
+                nutri_fb = f"Ingesta {int(kcal_in)} kcal ({'+' if balance_kcal >= 0 else ''}{balance_kcal} kcal vs TDEE): balance controlado.{cr_bit}"
         else:
-            nutri_fb = f"Registra tu alimentación en Lab y Diario (meta orientativa proteína {prot_lo}–{prot_hi} g/día · agua ≥{water_goal_l} L).{cr_bit}"
+            nutri_fb = f"Meta orientativa: proteína {prot_lo}–{prot_hi} g/día · agua ≥{water_goal_l} L.{cr_bit}"
 
         by_day[dk] = {
             "date": dk,
@@ -600,6 +757,9 @@ def _build_energy_and_load(
             "kcal_per_step": kcal_per_step,
             "neat_kcal": neat_kcal,
             "eat_kcal": eat_kcal,
+            "eat_met_ref_low": int(round(eat_met_lo)) if eat_kcal > 0 else None,
+            "eat_met_ref_high": int(round(eat_met_hi)) if eat_kcal > 0 else None,
+            "eat_stim_warning": eat_stim_warning,
             "eat_sessions": eat_sessions,
             "tdee_kcal": tdee_kcal,
             "tdee_low_kcal": tdee_low,
@@ -608,6 +768,12 @@ def _build_energy_and_load(
             "trimp_prev": trimp_prev,
             "trimp_2d": trimp_2d,
             "trimp_7d_avg": trimp_7d_avg,
+            "ewma_acute": ew_acute,
+            "ewma_chronic": ew_chronic,
+            "ewma_ratio": ew_ratio,
+            "ewma_mature": ew_mature,
+            "srpe_au": srpe_au,
+            "srpe_recommended": srpe_recommended,
             "strain_pct": strain_pct,
             "strain_zone": strain_zone,
             "strain_level": strain_level,
@@ -618,6 +784,7 @@ def _build_energy_and_load(
                 "protein_g": prot_in,
                 "water_l": water_in,
                 "last_meal_time": last_meal,
+                "creatine_taken": creatine_taken_today,
                 "balance_kcal": balance_kcal,
                 "water_goal_l": water_goal_l,
                 "creatine_daily_g": creatine_g,
@@ -635,9 +802,9 @@ def _build_energy_and_load(
             "kcal_per_step": kcal_per_step,
         },
         "caveat": (
-            "[límite científico] BMR calculado con Mifflin-St Jeor (1990). En gasto calórico de muñeca, "
-            "Shcherbina et al. (2017) hallaron error 27–93 % y O'Driscoll et al. (2020, BJSM) + Fuller et al. (2020) "
-            "confirman que ningún reloj mide calorías exactas. Usa el TDEE como rango orientativo (±15 %) y calibra con tu peso medio semanal."
+            "[límite científico] Carga: EWMA 7d/28d (Williams et al. 2017, BJSM; arranque en frío si n<28 d; ACWR no predice lesión de forma causal, Impellizzeri et al. 2020, IJSPP) "
+            "+ sRPE (Foster 2001 / Scott 2016). Calorías: BMR Mifflin-St Jeor (1990) + NEAT neto (~0,00040 kcal/kg/paso, Hall 2004 / Loftin 2010) + EAT del reloj "
+            "(error wearable 27–93 %, Shcherbina 2017 / O'Driscoll 2020 BJSM). Creatina 5 g/día (Kreider 2017; Northeast & Clifford 2021; Doma 2022; Gordji-Nejad 2024) no añade bono automático de recuperación."
         ),
         "by_day": by_day,
     }
@@ -1624,15 +1791,25 @@ def _build_cross_analysis(
         if a.get("date"):
             acts_by_day.setdefault(a["date"], []).append(a)
 
-    # Precalcular delta de rHR dia a dia (vs dia previo con rHR valido)
+    # Precalcular delta de rHR frente a basal movil causal (mediana de 7-14 dias previos < fecha; Buchheit 2014)
     rhr_delta_by_day: dict[str, int | None] = {}
-    prev_rhr_val: int | None = None
+    rhr_baseline_by_day: dict[str, float | None] = {}
+    prior_rhrs: list[int] = []
     for d in daily_series:
         rv = d.get("rhr")
         if isinstance(rv, int) and rv > 0:
-            rhr_delta_by_day[d["date"]] = (rv - prev_rhr_val) if prev_rhr_val is not None else 0
-            prev_rhr_val = rv
+            if prior_rhrs:
+                win = sorted(prior_rhrs[-14:])
+                mid = len(win) // 2
+                base = float(win[mid]) if len(win) % 2 == 1 else (win[mid - 1] + win[mid]) / 2.0
+                rhr_baseline_by_day[d["date"]] = round(base, 1)
+                rhr_delta_by_day[d["date"]] = int(round(rv - base))
+            else:
+                rhr_baseline_by_day[d["date"]] = float(rv)
+                rhr_delta_by_day[d["date"]] = 0
+            prior_rhrs.append(rv)
         else:
+            rhr_baseline_by_day[d["date"]] = None
             rhr_delta_by_day[d["date"]] = None
 
     # 1) Matriz dia a dia: Ayer (T-1) -> Noche y Hoy (D)
@@ -1667,6 +1844,10 @@ def _build_cross_analysis(
                     "pahr_pct": pahr_obj.get("pahr_pct") if pahr_obj else None,
                 }
             )
+        prev_acts.sort(
+            key=lambda x: (float(x.get("banister_real_m") or 0.0), int(x.get("duration_s") or 0)),
+            reverse=True,
+        )
 
         was_running = any(pa["type"] in ("Run", "VirtualRun") for pa in prev_acts)
         prev_category = "run" if was_running else ("other" if prev_acts else "rest")
@@ -1746,8 +1927,10 @@ def _build_cross_analysis(
                 "deep_pct": deep_pct,
                 "rem_pct": rem_pct,
                 "rhr": rhr,
+                "rhr_baseline": rhr_baseline_by_day.get(d_str),
                 "rhr_delta": rhr_delta,
                 "sleep_hr_mean": sl_hr.get("mean") if sl_hr else None,
+                "sleep_hr_aligned": bool(d.get("hr_aligned")),
                 "hrv_rmssd": d.get("hrv_rmssd"),
                 "spo2_min": sp.get("min") if sp else None,
                 "spo2_median": sp.get("median") if sp else None,
@@ -2063,9 +2246,12 @@ def _build_cross_analysis(
         pre_notes = str(j.get("notes") or "").strip()
         if not TIME_HHMM_RE.match(pre_time) or not _is_caffeine_intake(pre_txt):
             continue
-        is_multi_stim = _is_multi_stim_formula(pre_txt, pre_notes)
-        has_teacrine = bool(TEACRINE_RE.search(f"{pre_txt} {pre_notes}"))
-        has_yohimbine = bool(YOHIMBINE_RE.search(f"{pre_txt} {pre_notes}"))
+        stim_cls = _classify_stimulant_formula(pre_txt, pre_notes)
+        is_multi_stim = stim_cls["is_multi_stim"]
+        is_saw = stim_cls["is_psychotic_saw"]
+        has_teacrine = stim_cls["has_teacrine"]
+        has_yohimbine = stim_cls["has_yohimbine"]
+        half_scoop = stim_cls["half_scoop"]
         try:
             d_day = date.fromisoformat(d["date"])
             hh, mm = (int(x) for x in pre_time.split(":"))
@@ -2091,10 +2277,14 @@ def _build_cross_analysis(
                     prev_lvl = "info"
                 else:
                     prev_lvl = "ok"
-                extra_stim = (
-                    " Multi-estimulante (TeaCrine t½ 16,5–26,1 h potenciada por cafeína, He et al. 2017; yohimbina eleva FC): evita estimulantes por al menos 24 h."
-                    if is_multi_stim
-                    else ""
+                blend_note = (
+                    " Psychotic SAW (proprietary blend ~4,27 g sin mg públicos de TeaCrine/yohimbina; He 2017 / Barnes 2022): evita estimulantes por 24 h."
+                    if is_saw
+                    else (
+                        " Multi-estimulante (TeaCrine t½ 16,5–26,1 h potenciada por cafeína, He et al. 2017; yohimbina eleva FC): evita estimulantes hoy."
+                        if is_multi_stim
+                        else ""
+                    )
                 )
                 caffeine_alerts.append(
                     {
@@ -2106,12 +2296,13 @@ def _build_cross_analysis(
                         "gap_hours": None,
                         "preventive": True,
                         "multi_stim": is_multi_stim,
+                        "severe_sleep_delay": False,
                         "badge_label": f"Ingesta {pre_time} · corte ≥{cut_coffee} (café) / ≥{cut_high} (alto)",
                         "level": prev_lvl,
                         "threshold_note": f"Preventivo hoy: ≥8,8 h ({cut_coffee}) café ~107 mg · ≥13,2 h ({cut_high}) dosis alta ~217,5 mg",
                         "summary": (
                             f"{d['date']} {pre_time} ({pre_txt}): "
-                            f"margen de referencia Gardiner et al. (2023, 24 estudios): ≥8,8 h (desde {cut_coffee}, café ~107 mg) y ≥13,2 h (desde {cut_high}, ~217,5 mg).{extra_stim}"
+                            f"margen de referencia Gardiner et al. (2023, 24 estudios): ≥8,8 h (desde {cut_coffee}, café ~107 mg) y ≥13,2 h (desde {cut_high}, ~217,5 mg).{blend_note}"
                         ),
                     }
                 )
@@ -2119,33 +2310,59 @@ def _build_cross_analysis(
         gap_h = round((sleep_start_dt - intake_dt).total_seconds() / 3600.0, 2)
         if gap_h < 0 or gap_h > 24:
             continue
+        night_row = day_by_date.get(night_date_str, {})
+        night_sleep_min = night_row.get("sleep_net_min")
+        short_sleep_night = isinstance(night_sleep_min, (int, float)) and night_sleep_min < 420
         severe_delay = 2 <= sleep_start_dt.hour < 8
-        if severe_delay and (is_multi_stim or intake_dt.hour >= 12):
-            lvl = "warn"
-            threshold_note = (
-                f"retraso severo del inicio de sueño ({sleep_start_dt.strftime('%H:%M')}): "
-                "brecha larga por insomnio/latencia, no por toma temprana"
-            )
-        elif is_multi_stim and gap_h < 16.0:
-            lvl = "warn"
-            threshold_note = "multi-estimulante (>300 mg / TeaCrine t½ 16,5–26,1 h · supera referencia 217,5 mg)"
-        elif gap_h < 8.8:
-            lvl = "warn"
-            threshold_note = "< 8,8 h (referencia café ~107 mg)"
-        elif gap_h < 13.2:
-            lvl = "info"
-            threshold_note = "< 13,2 h (referencia pre-entreno dosis alta ~217,5 mg)"
+        multi_cutoff = 13.2 if half_scoop else 16.0
+
+        if is_multi_stim:
+            if severe_delay and (intake_dt.hour >= 10 or short_sleep_night):
+                lvl = "warn"
+                threshold_note = (
+                    f"retraso severo de sueño ({sleep_start_dt.strftime('%H:%M')}) tras multi-estimulante"
+                    + (" (proprietary blend sin mg públicos de TeaCrine/yohimbina)" if is_saw else "")
+                    + ": brecha larga por latencia, no por toma temprana"
+                )
+            elif gap_h < multi_cutoff:
+                lvl = "warn"
+                threshold_note = (
+                    f"< {multi_cutoff:.1f} h para multi-estimulante"
+                    + (" (½ scoop)" if half_scoop else " (1 scoop · >300 mg / TeaCrine t½ 16,5–26,1 h)")
+                )
+            else:
+                lvl = "info"
+                threshold_note = f"≥ {multi_cutoff:.1f} h tras multi-estimulante (vigilar carry-over de TeaCrine 16,5–26,1 h)"
         else:
-            lvl = "ok"
-            threshold_note = "≥ 13,2 h (ventana amplia)"
+            if gap_h < 8.8:
+                lvl = "warn"
+                threshold_note = "< 8,8 h (referencia café ~107 mg)"
+            elif gap_h < 13.2:
+                lvl = "info"
+                threshold_note = "< 13,2 h (referencia dosis alta ~217,5 mg)"
+            elif severe_delay and intake_dt.hour >= 14:
+                lvl = "info"
+                threshold_note = (
+                    f"inicio tardío ({sleep_start_dt.strftime('%H:%M')}) tras cafeína ≥14:00 "
+                    "(correlación observacional, no causalidad confirmada)"
+                )
+            else:
+                lvl = "ok"
+                threshold_note = "≥ 13,2 h (ventana amplia)"
 
         carry_parts: list[str] = []
+        if is_saw:
+            carry_parts.append(
+                "Psychotic SAW es proprietary blend (~4,27 g sin mg públicos de TeaCrine/yohimbina)."
+            )
         if has_teacrine:
             carry_parts.append(
-                "He et al. (2017, J. Caffeine Res.): la cafeína aumenta la exposición sistémica (AUC/Cmax) de TeaCrine (t½ 16,5–26,1 h); posibles restos activos al día siguiente → evita estimulantes hoy."
+                "He et al. (2017, J. Caffeine Res.): la cafeína eleva Cmax y AUC de TeaCrine (t½ 16,5–26,1 h) sin cambiar t½; posibles restos activos hoy → evita estimulantes."
             )
         if has_yohimbine:
-            carry_parts.append("Yohimbina/rauwolscina eleva tono simpático y FC durante el esfuerzo.")
+            carry_parts.append(
+                "Barnes et al. (2022, IJERPH): yohimbina HCl aguda eleva significativamente FC y catecolaminas en esfuerzo."
+            )
         carry_txt = (" " + " ".join(carry_parts)) if carry_parts else ""
 
         caffeine_alerts.append(
@@ -2169,7 +2386,7 @@ def _build_cross_analysis(
                 "summary": (
                     f"{d['date']} {pre_time} ({pre_txt}) → sueño {sleep_start_dt.strftime('%H:%M')} "
                     f"(brecha {gap_h:.1f} h · {threshold_note}). Gardiner 2023 (24 estudios): "
-                    f"efecto promedio −45 min sueño total, −11,4 min profundo, −7 % eficiencia.{carry_txt}"
+                    f"−45 min sueño total, −11,4 min profundo, −7 % eficiencia.{carry_txt}"
                 ),
             }
         )
@@ -2307,7 +2524,10 @@ def _build_executive_verdict(
 
         sm = m_row.get("sleep_net_min") if m_row else day_obj.get("sleep_net_min")
         rd = m_row.get("rhr_delta") if m_row else None
+        rhr_base = m_row.get("rhr_baseline") if m_row else None
         rhr_val = m_row.get("rhr") if m_row else day_obj.get("rhr")
+        sl_hr_mean = m_row.get("sleep_hr_mean") if m_row else None
+        sl_hr_aligned = bool(m_row.get("sleep_hr_aligned")) if m_row else False
         hrv_val = (
             m_row.get("hrv_rmssd")
             if (m_row and m_row.get("hrv_rmssd") is not None)
@@ -2319,6 +2539,38 @@ def _build_executive_verdict(
         prev_b = float((m_row.get("prev_banister_m") if m_row else 0.0) or 0.0)
         prev_l = float((m_row.get("prev_load") if m_row else 0.0) or 0.0)
         prev_acts = (m_row.get("prev_activities") if m_row else None) or []
+
+        # Media causal previa de pulso nocturno (solo dias < day_str con alineacion fiable)
+        prior_sl_hrs = [
+            float(d_p["sleep_hr"]["mean"])
+            for d_p in daily_series
+            if day_str is not None
+            and str(d_p.get("date") or "") < day_str
+            and isinstance(d_p.get("sleep_hr"), dict)
+            and isinstance(d_p["sleep_hr"].get("mean"), (int, float))
+        ]
+        sl_hr_delta = (
+            round(float(sl_hr_mean) - (sum(prior_sl_hrs) / len(prior_sl_hrs)), 1)
+            if (sl_hr_aligned and isinstance(sl_hr_mean, (int, float)) and prior_sl_hrs)
+            else None
+        )
+        # SD de sueno estrictamente causal (solo noches <= day_str, evitando data leakage futuro)
+        causal_sleep_mins = [
+            float(d_p["sleep_net_min"])
+            for d_p in daily_series
+            if (day_str is None or str(d_p.get("date") or "") <= day_str)
+            and isinstance(d_p.get("sleep_net_min"), (int, float))
+            and d_p["sleep_net_min"] > 0
+        ]
+        if len(causal_sleep_mins) >= 2:
+            c_mu = sum(causal_sleep_mins) / len(causal_sleep_mins)
+            sl_sd_d: float | None = math.sqrt(sum((x - c_mu) ** 2 for x in causal_sleep_mins) / (len(causal_sleep_mins) - 1))
+        else:
+            sl_sd_d = None
+
+        night_stim_warn = [
+            ca for ca in day_caf if ca.get("night_date") == day_str and (ca.get("severe_sleep_delay") or ca.get("multi_stim")) and ca.get("level") == "warn"
+        ]
 
         if m_row:
             if sm is not None:
@@ -2332,22 +2584,51 @@ def _build_executive_verdict(
                     score_d -= 12
                     factors_d.append("sueño corto <6 h (−12)")
 
+            # Evaluar rHR frente a basal movil causal + pulso nocturno medio (cuando hr_aligned=True)
+            night_hr_gap = (
+                round(float(sl_hr_mean) - float(rhr_val), 1)
+                if (sl_hr_aligned and isinstance(sl_hr_mean, (int, float)) and isinstance(rhr_val, (int, float)))
+                else None
+            )
+            night_hr_elevated = (sl_hr_delta is not None and sl_hr_delta >= 2.5) or (
+                night_hr_gap is not None and night_hr_gap >= 4.0
+            )
+            if sl_hr_delta is not None and sl_hr_delta >= 2.5:
+                night_hr_gap_s = f"+{sl_hr_delta} vs media previa"
+            elif night_hr_gap is not None and night_hr_gap >= 4.0:
+                night_hr_gap_s = f"+{night_hr_gap} sobre rHR"
+            else:
+                night_hr_gap_s = "elevado"
+
             if rd is not None:
-                if rd <= 0:
-                    score_d += 8
-                    factors_d.append("rHR estable o en descenso (+8)")
+                if rd <= 0 and not night_hr_elevated:
+                    score_d += 6
+                    factors_d.append(f"rHR estable vs basal {rhr_base or rhr_val} (+6)")
+                elif rd <= 0 and night_hr_elevated:
+                    score_d -= 4
+                    factors_d.append(f"pulso nocturno medio elevado ({sl_hr_mean} bpm, {night_hr_gap_s}) pese a rHR {rhr_val} (−4)")
+                elif rd == 2:
+                    score_d -= 4
+                    factors_d.append(f"rHR +2 bpm sobre basal {rhr_base} (−4)")
                 elif rd == 3:
                     score_d -= 10
-                    factors_d.append("rHR +3 bpm tras carga (−10)")
+                    factors_d.append(f"rHR +3 bpm sobre basal {rhr_base} (−10)")
                 elif rd >= 4:
                     score_d -= 16
-                    factors_d.append(f"rHR +{rd} bpm (−16)")
+                    factors_d.append(f"rHR +{rd} bpm sobre basal {rhr_base} (−16)")
+            elif night_hr_elevated:
+                score_d -= 6
+                factors_d.append(f"pulso nocturno medio elevado ({sl_hr_mean} bpm, {night_hr_gap_s}) (−6)")
 
-            # HRV vs SWC previa (excluyendo el dia evaluado para evitar data leakage y sin bono por normalidad).
+            if night_stim_warn:
+                score_d -= 6
+                factors_d.append(f"retraso de sueño / carry-over multi-estimulante ({night_stim_warn[0].get('sleep_start_hhmm') or 'tardío'}) (−6)")
+
+            # HRV vs SWC estrictamente causal (solo dias < day_str; sin data leakage futuro ni bono por normalidad)
             prior_lns = [
                 float(r["ln_rmssd"])
                 for r in hrv_timeline
-                if r.get("date") != day_str and isinstance(r.get("ln_rmssd"), (int, float))
+                if day_str is not None and str(r.get("date") or "") < day_str and isinstance(r.get("ln_rmssd"), (int, float))
             ]
             p_lo_ms: float | None = None
             p_hi_ms: float | None = None
@@ -2358,11 +2639,11 @@ def _build_executive_verdict(
                 p_swc = 0.5 * p_sd
                 p_lo_ms = round(math.exp(p_mu - p_swc), 1)
                 p_hi_ms = round(math.exp(p_mu + p_swc), 1)
-                if hrv_mature:
+                if len(prior_lns) >= 14:
                     upto = [
                         float(r["ln_rmssd"])
                         for r in hrv_timeline
-                        if (day_str is None or str(r.get("date") or "") <= day_str)
+                        if str(r.get("date") or "") <= day_str
                         and isinstance(r.get("ln_rmssd"), (int, float))
                     ][-7:]
                     ln_eval = sum(upto) / len(upto) if upto else math.log(hrv_val)
@@ -2370,19 +2651,19 @@ def _build_executive_verdict(
                     if ln_eval < p_mu - p_swc:
                         hrv_below_swc = True
                         score_d -= 8
-                        factors_d.append(f"HRV 7d {eval_ms} ms bajo SWC previa {p_lo_ms}–{p_hi_ms} (−8)")
+                        factors_d.append(f"HRV 7d {eval_ms} ms bajo SWC causal {p_lo_ms}–{p_hi_ms} (−8)")
                     else:
-                        factors_d.append(f"HRV 7d {eval_ms} ms en/sobre SWC previa {p_lo_ms}–{p_hi_ms} (0, sin bono)")
+                        factors_d.append(f"HRV 7d {eval_ms} ms en/sobre SWC causal {p_lo_ms}–{p_hi_ms} (0, sin bono)")
                 else:
                     if math.log(hrv_val) < p_mu - p_swc:
                         hrv_below_swc = True
-                        score_d -= 4
+                        score_d -= 6
                         factors_d.append(
-                            f"HRV {hrv_val} ms bajo SWC previa {p_lo_ms}–{p_hi_ms} (−4; provisional n={hrv_n}<14)"
+                            f"HRV {hrv_val} ms bajo SWC causal {p_lo_ms}–{p_hi_ms} (−6; provisional n={len(prior_lns)}<14)"
                         )
                     else:
                         factors_d.append(
-                            f"HRV {hrv_val} ms en/sobre SWC previa {p_lo_ms}–{p_hi_ms} (0; provisional n={hrv_n}<14, sin bono)"
+                            f"HRV {hrv_val} ms en/sobre SWC causal {p_lo_ms}–{p_hi_ms} (0; provisional n={len(prior_lns)}<14, sin bono)"
                         )
 
             # Sin bono por SpO2 normal (ausencia de alarma != extra de rendimiento)
@@ -2393,9 +2674,21 @@ def _build_executive_verdict(
                 score_d -= 8
                 factors_d.append(f"SpO₂ mediana nocturna baja {sp_med} % (−8)")
 
+            prev_date_key = m_row.get("prev_date") if m_row else None
+            prev_day_obj = daily_by_date.get(prev_date_key or "", {})
+            prev_j_obj = prev_day_obj.get("journal") if isinstance(prev_day_obj.get("journal"), dict) else {}
+            prev_stim = _classify_stimulant_formula(
+                str(prev_j_obj.get("preworkout") or ""), str(prev_j_obj.get("notes") or "")
+            )["is_multi_stim"]
+
             if prev_b >= 95 or prev_l >= 50:
-                score_d -= 8
-                factors_d.append("carga alta ayer (−8)")
+                if prev_stim:
+                    # Evitar doble penalizacion (el carry-over del multi-estimulante ya penaliza y ademas infla FC/TRIMP)
+                    score_d -= 4
+                    factors_d.append("carga ayer con TRIMP inflado por multi-estimulante (−4)")
+                else:
+                    score_d -= 8
+                    factors_d.append("carga alta ayer (−8)")
             elif prev_b >= 50 or prev_l >= 30:
                 score_d -= 4
                 factors_d.append("carga moderada ayer (−4)")
@@ -2405,29 +2698,42 @@ def _build_executive_verdict(
 
             # ---------- Explicaciones cientificas profundas por metrica del dia ----------
             # 1) rHR
-            rhr_status = "ok" if (rd is not None and rd <= 1) else ("alert" if (rd is not None and rd >= 4) else ("warn" if (rd is not None and rd >= 2) else "info"))
+            rhr_status = (
+                "alert"
+                if (rd is not None and rd >= 4)
+                else ("warn" if ((rd is not None and rd >= 2) or night_hr_elevated) else ("ok" if rd is not None else "info"))
+            )
             rhr_causes: list[str] = []
             if day_late:
                 rhr_causes.append(f"entreno tardío ({day_late[0]['gap_label']} antes de dormir)")
+            if night_stim_warn:
+                rhr_causes.append(f"multi-estimulante / retraso sueño ({night_stim_warn[0].get('sleep_start_hhmm')})")
+            if night_hr_elevated:
+                rhr_causes.append(f"pulso medio nocturno alto ({sl_hr_mean} bpm, {night_hr_gap_s})")
             if prev_b >= 50 or prev_l >= 30:
                 rhr_causes.append(f"carga del día anterior (TRIMP cal. {round(prev_b, 1)})")
             if sm is not None and sm < 390:
                 rhr_causes.append(f"sueño corto ({sm // 60}h {sm % 60:02d}m)")
             if not rhr_causes:
-                rhr_causes.append("sin sobrecarga aguda registrada el día previo" if (rd is None or rd <= 1) else "posible fatiga residual, hidratación, cena tardía o estrés no medido")
+                rhr_causes.append("sin sobrecarga aguda registrada el día previo" if rhr_status == "ok" else "posible fatiga residual, hidratación, cena tardía o estrés no medido")
             insights_d.append(
                 {
                     "id": "rhr",
                     "title": "Pulso en reposo (rHR)",
                     "value": f"{rhr_val} bpm" if rhr_val is not None else "—",
-                    "delta": f"{'+' if rd > 0 else ''}{rd} bpm vs basal" if rd is not None else "Sin basal previa",
+                    "delta": (
+                        f"{'+' if rd > 0 else ''}{rd} bpm vs basal {rhr_base}"
+                        + (f" · FC sueño {sl_hr_mean}" if sl_hr_mean is not None else "")
+                        if rd is not None
+                        else "Sin basal previa"
+                    ),
                     "status": rhr_status,
                     "status_label": "Elevado" if rhr_status in ("warn", "alert") else ("Estable" if rhr_status == "ok" else "Sin dato"),
-                    "evidence": "[medido en reloj/Intervals]",
-                    "meaning": "Refleja el tono simpático y el coste cardiovascular basal al dormir. Subidas de ≥3–4 bpm sobre tu media suelen acompañar carga aguda, déficit de sueño o estrés fisiológico.",
+                    "evidence": "[medido] rHR vs basal móvil causal 7–14d (Buchheit 2014)",
+                    "meaning": "Refleja el tono simpático y el coste cardiovascular basal al dormir. Se compara frente a tu mediana móvil causal (no solo ayer) junto con la FC media nocturna.",
                     "why": f"Asociado a: {', '.join(rhr_causes)}.",
                     "recommendation": (
-                        "Prioriza intensidad baja (Z1–Z2 o movilidad), hidratación y terminar entrenos >4 h antes de dormir."
+                        "Prioriza intensidad baja (Z1–Z2 o movilidad), hidratación, cero estimulantes hoy y terminar entrenos >4 h antes de dormir."
                         if rhr_status in ("warn", "alert")
                         else "Respuesta cardiovascular basal estable; puedes entrenar según plan."
                     ),
@@ -2450,9 +2756,9 @@ def _build_executive_verdict(
                     "evidence": "[medido] duración · [límite] fases ópticas*",
                     "meaning": "La duración total y la regularidad de horarios tienen alta validez en muñeca y predicen recuperación y riesgo cardiometabólico mejor que los porcentajes de fases PPG* (50–75 % precisión vs PSG).",
                     "why": (
-                        f"Tu variabilidad de duración en la ventana es ±{round(sl_sd)} min"
-                        + (" (irregularidad alta >90 min)." if isinstance(sl_sd, (int, float)) and sl_sd > 90 else ".")
-                        if isinstance(sl_sd, (int, float))
+                        f"Tu variabilidad causal de duración hasta este día es ±{round(sl_sd_d)} min"
+                        + (" (irregularidad alta >90 min)." if isinstance(sl_sd_d, (int, float)) and sl_sd_d > 90 else ".")
+                        if isinstance(sl_sd_d, (int, float))
                         else "Aún se acumulan noches para medir regularidad."
                     ),
                     "recommendation": "Mantén una hora fija de acostarte y despertar (ventana ±30–45 min) en lugar de compensar solo el fin de semana (Depner 2019).",
@@ -2541,7 +2847,11 @@ def _build_executive_verdict(
                     "evidence": "[algoritmo validado] Banister TRIMPexp 1 Hz calibrado",
                     "meaning": "Calcula la carga interna exponencial real usando tu rHR medida y HRmax observada en vez de las zonas por defecto del reloj (evitando el sesgo del perfil de fábrica).",
                     "why": (
-                        f"Sesión(es) del día anterior: {prev_names}. En pesas el PPG subestima −7 a −10+ bpm y en natación 13 a >50 bpm."
+                        (
+                            f"Sesión(es) del día anterior: {prev_names}. ⚠ Multi-estimulante registrado ayer (cafeína alta + yohimbina/TeaCrine) infló la FC y el TRIMP de sesión; usa sRPE (min × RPE) como referencia principal."
+                            if prev_stim
+                            else f"Sesión(es) del día anterior: {prev_names}. En pesas sin estimulante el PPG suele subestimar −7 a −10+ bpm y en natación 13 a >50 bpm."
+                        )
                         if prev_acts
                         else "Sin sesiones registradas el día previo, favoreciendo recuperación aguda."
                     ),
@@ -2590,12 +2900,12 @@ def _build_executive_verdict(
                 }
             )
 
-        if isinstance(sl_sd, (int, float)) and sl_sd > 90:
+        if isinstance(sl_sd_d, (int, float)) and sl_sd_d > 90:
             score_d -= 6
-            factors_d.append(f"irregularidad sueño ±{round(sl_sd)}m (−6)")
-        elif isinstance(sl_sd, (int, float)) and sl_sd > 60:
+            factors_d.append(f"irregularidad sueño ±{round(sl_sd_d)}m (−6)")
+        elif isinstance(sl_sd_d, (int, float)) and sl_sd_d > 60:
             score_d -= 3
-            factors_d.append(f"regularidad moderada ±{round(sl_sd)}m (−3)")
+            factors_d.append(f"regularidad moderada ±{round(sl_sd_d)}m (−3)")
 
         score_d = max(15, min(98, int(round(score_d))))
         if score_d >= 74:

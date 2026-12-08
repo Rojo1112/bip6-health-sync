@@ -1587,10 +1587,11 @@ function renderEnergyAndLoad(data) {
   if (caveatEl && block.caveat) caveatEl.textContent = block.caveat;
   if (!d) return;
 
-  // 1) Perilla semicircular animada de Carga y Desgaste (48h)
+  // 1) Perilla semicircular animada de Carga EWMA 7d/28d (Williams 2017) + sRPE
   const dialArc = document.getElementById("dial-arc");
   const dialNeedle = document.getElementById("dial-needle");
   const dialVal = document.getElementById("dial-trimp-val");
+  const dialUnit = document.getElementById("dial-trimp-unit");
   const dialSub = document.getElementById("dial-trimp-sub");
   const dialChip = document.getElementById("dial-zone-chip");
   const dialLen = 345.6;
@@ -1612,12 +1613,46 @@ function renderEnergyAndLoad(data) {
     const deg = -90 + pct * 180;
     dialNeedle.style.transform = `rotate(${deg.toFixed(1)}deg)`;
   }
-  if (dialVal) dialVal.textContent = `${d.trimp_2d}`;
+  if (dialVal) {
+    dialVal.textContent = d.ewma_ratio !== null && d.ewma_ratio !== undefined ? `${d.ewma_ratio}×` : `${d.ewma_acute}`;
+  }
+  if (dialUnit) {
+    dialUnit.textContent = d.ewma_ratio !== null && d.ewma_ratio !== undefined ? "EWMA 7d/28d" : "TRIMP agudo";
+  }
   if (dialSub) {
-    dialSub.textContent = `Hoy ${d.trimp_day} + ayer ${d.trimp_prev} TRIMP · media diaria 7d: ${d.trimp_7d_avg} TRIMP`;
+    const srpeBit = d.srpe_au != null ? ` · sRPE ${d.srpe_au} UA` : "";
+    dialSub.textContent = `Aguda ${d.ewma_acute} / Crónica ${d.ewma_chronic} · Hoy ${d.trimp_day} + ayer ${d.trimp_prev} TRIMP${srpeBit}`;
   }
   const dialPlain = document.getElementById("dial-plain-note");
   if (dialPlain) dialPlain.textContent = d.strain_plain_explanation || "";
+
+  // Sincronizar strip rápido diario con la entrada actual del journal
+  const qForm = document.getElementById("quick-day-form");
+  if (qForm && !qForm.contains(document.activeElement)) {
+    const jEntry = (data.journal || {})[d.date] || null;
+    const preVal = jEntry?.preworkout || "";
+    const preSel = qForm.elements.pre_preset;
+    if (preSel) {
+      const optMatch = [...preSel.options].find((o) => o.value === preVal);
+      if (optMatch) {
+        preSel.value = preVal;
+      } else if (/psyc[ho]*t[hi]*c|saw/i.test(preVal)) {
+        preSel.value = /1\/2|½|medio/i.test(preVal)
+          ? "Psychotic SAW (½ scoop)"
+          : "Psychotic SAW (1 scoop: 350-390mg cafeína + TeaCrine + yohimbina)";
+      } else if (/caf[eé]|tinto|espresso/i.test(preVal)) {
+        preSel.value = "Café (~107 mg)";
+      } else {
+        preSel.value = "";
+      }
+    }
+    if (qForm.elements.preworkout_time) qForm.elements.preworkout_time.value = jEntry?.preworkout_time || "";
+    if (qForm.elements.rpe) qForm.elements.rpe.value = jEntry?.rpe ?? "";
+    if (qForm.elements.creatine_taken) {
+      qForm.elements.creatine_taken.checked =
+        typeof jEntry?.creatine_taken === "boolean" ? jEntry.creatine_taken : (prof.creatine_daily_g || 0) >= 3;
+    }
+  }
   if (dialChip) {
     dialChip.textContent = d.strain_zone || "—";
     dialChip.className = `obs-chip ${
@@ -1700,10 +1735,79 @@ function renderEnergyAndLoad(data) {
       );
     } else {
       sessBox.replaceChildren(
-        el("span", { class: "obs-muted", text: "Sin sesiones de ejercicio ese día (gasto = BMR + pasos)." })
+        el("span", { class: "obs-muted", text: "Sin sesiones de ejercicio ese día (gasto = BMR + pasos netos)." })
       );
     }
   }
+
+  const stimWarnEl = document.getElementById("tdee-stim-warn");
+  if (stimWarnEl) {
+    if (d.eat_stim_warning) {
+      stimWarnEl.textContent = d.eat_stim_warning;
+      stimWarnEl.hidden = false;
+    } else {
+      stimWarnEl.hidden = true;
+      stimWarnEl.textContent = "";
+    }
+  }
+}
+
+function initQuickDayForm() {
+  const form = document.getElementById("quick-day-form");
+  const btn = document.getElementById("btn-save-quick");
+  if (!form) return;
+  form.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const dateStr = state.selectedDay || state.overview?.today;
+    if (!dateStr) return;
+    const prev = (state.overview?.journal || {})[dateStr] || {};
+    const preVal = form.elements.pre_preset.value.trim();
+    const timeVal = form.elements.preworkout_time.value.trim();
+    const rpeRaw = form.elements.rpe.value;
+    if (preVal && !timeVal) {
+      showToast("Indica la hora de toma del estimulante para cruzarla con tu sueño.", 4500);
+      form.elements.preworkout_time.focus();
+      return;
+    }
+    let rpeNum = null;
+    if (rpeRaw !== "") {
+      rpeNum = Number(rpeRaw);
+      if (!Number.isInteger(rpeNum) || rpeNum < 1 || rpeNum > 10) {
+        showToast("El RPE debe ser un entero entre 1 y 10.", 4000);
+        form.elements.rpe.focus();
+        return;
+      }
+    }
+    const payload = {
+      date: dateStr,
+      morning_feel: prev.morning_feel ?? null,
+      rpe: rpeNum,
+      preworkout: preVal,
+      preworkout_time: preVal ? timeVal : "",
+      kcal_intake: prev.kcal_intake ?? null,
+      protein_g: prev.protein_g ?? null,
+      water_l: prev.water_l ?? null,
+      last_meal_time: prev.last_meal_time || "",
+      creatine_taken: Boolean(form.elements.creatine_taken.checked),
+      notes: prev.notes || "",
+    };
+    if (btn) btn.disabled = true;
+    try {
+      const resp = await fetch("/api/journal", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": CSRF_TOKEN },
+        body: JSON.stringify(payload),
+      });
+      const res = await resp.json();
+      if (!resp.ok || !res.ok) throw new Error(res.error || `HTTP ${resp.status}`);
+      showToast(`Registro rápido guardado para ${dateStr}.`);
+      await loadOverview(false);
+    } catch (err) {
+      showToast(`Error al guardar: ${err.message}`, 5000);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
 }
 
 function initAthleteProfileForm() {
@@ -3427,6 +3531,7 @@ function initJournalForm() {
     statusEl.textContent = "Guardando…";
     statusEl.classList.remove("is-error");
 
+    const prevEntry = (state.overview?.journal || {})[form.elements.date.value] || {};
     const payload = {
       date: form.elements.date.value,
       preworkout: form.elements.preworkout.value.trim(),
@@ -3437,6 +3542,7 @@ function initJournalForm() {
       protein_g: form.elements.protein_g?.value === "" ? null : Number(form.elements.protein_g?.value),
       water_l: form.elements.water_l?.value === "" ? null : Number(form.elements.water_l?.value),
       last_meal_time: (form.elements.last_meal_time?.value || "").trim(),
+      creatine_taken: prevEntry.creatine_taken ?? null,
       notes: form.elements.notes.value.trim(),
     };
 
@@ -3734,6 +3840,7 @@ initThemeAndMotion();
 initMainTabs();
 initControls();
 initAthleteProfileForm();
+initQuickDayForm();
 initJournalForm();
 loadOverview(false);
 initLiveEvents();

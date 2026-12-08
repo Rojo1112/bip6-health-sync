@@ -213,19 +213,19 @@
                 <article class="obs-card obs-dial-card">
                   <div class="obs-dial-head">
                     <div>
-                      <span class="obs-kicker">PERILLA DE CARGA Y DESGASTE (48 H)</span>
-                      <p class="obs-muted">Banister TRIMPexp 1 Hz calibrado · hoy + ayer</p>
+                      <span class="obs-kicker">PERILLA DE CARGA · EWMA 7D / 28D</span>
+                      <p class="obs-muted">Williams et al. (2017, BJSM) + sRPE (Foster 2001)</p>
                     </div>
                     <span id="dial-zone-chip" class="obs-chip obs-chip-muted">—</span>
                   </div>
 
                   <div class="obs-dial-stage">
-                    <svg class="obs-dial-svg" viewBox="0 0 300 164" role="img" aria-label="Perilla de desgaste físico 48 horas">
+                    <svg class="obs-dial-svg" viewBox="0 0 300 164" role="img" aria-label="Perilla de desgaste EWMA aguda frente a crónica">
                       <path class="obs-dial-track" d="M 40 140 A 110 110 0 0 1 260 140" />
                       <path id="dial-arc" class="obs-dial-arc" d="M 40 140 A 110 110 0 0 1 260 140" />
-                      <text x="34" y="158" class="obs-dial-lbl" text-anchor="middle">0</text>
-                      <text x="150" y="18" class="obs-dial-lbl" text-anchor="middle">Óptimo</text>
-                      <text x="266" y="158" class="obs-dial-lbl" text-anchor="middle">Máx</text>
+                      <text x="34" y="158" class="obs-dial-lbl" text-anchor="middle">0×</text>
+                      <text x="150" y="18" class="obs-dial-lbl" text-anchor="middle">1,0×</text>
+                      <text x="266" y="158" class="obs-dial-lbl" text-anchor="middle">2,0×</text>
                       <g id="dial-needle" class="obs-dial-needle">
                         <line x1="150" y1="140" x2="150" y2="44" class="obs-dial-needle-line" />
                         <circle cx="150" cy="140" r="7.5" class="obs-dial-hub" />
@@ -234,11 +234,28 @@
                     </svg>
                     <div class="obs-dial-readout">
                       <strong id="dial-trimp-val" class="obs-dial-num">—</strong>
-                      <span class="obs-unit">TRIMP 48h</span>
+                      <span id="dial-trimp-unit" class="obs-unit">EWMA</span>
                     </div>
                     <p id="dial-trimp-sub" class="obs-dial-sub">—</p>
                     <p id="dial-plain-note" class="obs-dial-plain">—</p>
                   </div>
+
+                  <!-- Strip rápido de registro diario (pre-entreno + RPE + creatina) -->
+                  <form id="quick-day-form" class="obs-quick-strip" novalidate>
+                    <select id="qd-pre" name="pre_preset" aria-label="Estimulante hoy">
+                      <option value="">Sin pre-entreno</option>
+                      <option value="Café (~107 mg)">Café (~107 mg)</option>
+                      <option value="Psychotic SAW (½ scoop)">Psychotic SAW ½ scoop</option>
+                      <option value="Psychotic SAW (1 scoop: 350-390mg cafeína + TeaCrine + yohimbina)">Psychotic SAW 1 scoop</option>
+                    </select>
+                    <input type="time" id="qd-time" name="preworkout_time" aria-label="Hora de toma" />
+                    <input type="number" id="qd-rpe" name="rpe" min="1" max="10" step="1" placeholder="RPE" aria-label="RPE del día (1 a 10)" />
+                    <label class="obs-quick-check">
+                      <input type="checkbox" id="qd-creatine" name="creatine_taken" />
+                      <span>Creatina 5g</span>
+                    </label>
+                    <button type="submit" class="obs-btn obs-btn-subtle" id="btn-save-quick">Guardar</button>
+                  </form>
 
                   <div id="dial-nutri-box" class="obs-nutri-inline"></div>
                 </article>
@@ -283,6 +300,7 @@
                   </div>
 
                   <div id="tdee-sessions-list" class="obs-eat-list"></div>
+                  <p id="tdee-stim-warn" class="obs-source-alert" hidden></p>
 
                   <details class="obs-disclosure">
                     <summary>Base científica y margen de error (±15 %)</summary>

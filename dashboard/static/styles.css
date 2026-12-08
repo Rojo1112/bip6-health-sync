@@ -2167,3 +2167,46 @@ h3 {
 .obs-caveat-mini {
   margin-top: 0.5rem;
 }
+
+/* Strip rápido diario (estimulante + hora + RPE + creatina) */
+.obs-quick-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.55rem 0.65rem;
+  border-radius: 13px;
+  background: color-mix(in srgb, var(--bg) 60%, var(--surface-2));
+  border: 1px solid var(--border);
+}
+
+.obs-quick-strip select,
+.obs-quick-strip input[type="time"],
+.obs-quick-strip input[type="number"] {
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  border-radius: 9px;
+  padding: 0.34rem 0.5rem;
+  font: inherit;
+  font-size: 0.78rem;
+}
+
+.obs-quick-strip select {
+  flex: 1 1 155px;
+  min-width: 135px;
+}
+
+.obs-quick-strip input[type="number"] {
+  width: 66px;
+}
+
+.obs-quick-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.77rem;
+  color: var(--muted);
+  cursor: pointer;
+  white-space: nowrap;
+}

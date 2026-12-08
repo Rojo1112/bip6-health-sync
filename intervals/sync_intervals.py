@@ -68,6 +68,27 @@ def load_existing_items(path: Path) -> list[dict[str, Any]]:
     return []
 
 
+NON_ZERO_BIOMETRIC_KEYS = frozenset(
+    {
+        "sleepSecs",
+        "sleepScore",
+        "restingHR",
+        "hrv",
+        "steps",
+        "ctl",
+        "atl",
+        "moving_time",
+        "elapsed_time",
+        "distance",
+        "average_heartrate",
+        "max_heartrate",
+        "calories",
+        "icu_training_load",
+        "trimp",
+    }
+)
+
+
 def merge_by_id(
     existing: list[dict[str, Any]],
     incoming: Any,
@@ -91,11 +112,27 @@ def merge_by_id(
             if prev is None:
                 merged[key] = dict(row)
             else:
-                # Preservar campos ya medidos si el nuevo sync trae null/vacio temporal
+                # Preservar campos ya medidos si el nuevo sync trae null, vacio o 0 temporal sobre >0
                 combined = dict(prev)
                 for k, v in row.items():
-                    if v is not None or k not in combined:
-                        combined[k] = v
+                    old_v = combined.get(k)
+                    if v is None:
+                        if k not in combined:
+                            combined[k] = v
+                        continue
+                    if isinstance(v, str) and not v.strip() and isinstance(old_v, str) and old_v.strip():
+                        continue
+                    if (
+                        k in NON_ZERO_BIOMETRIC_KEYS
+                        and isinstance(v, (int, float))
+                        and not isinstance(v, bool)
+                        and v == 0
+                        and isinstance(old_v, (int, float))
+                        and not isinstance(old_v, bool)
+                        and old_v > 0
+                    ):
+                        continue
+                    combined[k] = v
                 merged[key] = combined
     return sorted(merged.values(), key=lambda r: str(r.get(sort_key) or ""), reverse=reverse)
 

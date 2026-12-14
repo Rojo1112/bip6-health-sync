@@ -264,21 +264,24 @@
                 <article class="obs-card obs-tdee-card">
                   <div class="obs-dial-head">
                     <div>
-                      <span class="obs-kicker">GASTO CALÓRICO DIARIO (DE DÓNDE SALE EL TOTAL)</span>
-                      <p id="tdee-band-line" class="obs-muted">Rango realista ±15 %</p>
+                      <span class="obs-kicker">GASTO CALÓRICO DIARIO (PRESUPUESTO 24 H)</span>
+                      <p id="tdee-band-line" class="obs-muted">Rango propagado (RSS)</p>
                     </div>
-                    <span class="obs-chip obs-chip-muted">Mifflin-St Jeor + NEAT + EAT</span>
+                    <span id="tdee-model-chip" class="obs-chip obs-chip-muted">BMR + Base 24h + NEAT + EAT + TEF</span>
                   </div>
 
                   <div class="obs-tdee-total">
                     <strong id="tdee-total-val" class="obs-big-num">—</strong>
-                    <span class="obs-unit">kcal* est.</span>
+                    <span class="obs-unit">kcal est.</span>
+                    <span id="tdee-partial-chip" class="obs-chip obs-chip-warn" hidden>Día en curso</span>
                   </div>
 
                   <div class="obs-stacked-bar" role="presentation">
                     <div id="tdee-bar-bmr" class="obs-s-seg obs-s-bmr"></div>
+                    <div id="tdee-bar-post" class="obs-s-seg obs-s-post"></div>
                     <div id="tdee-bar-neat" class="obs-s-seg obs-s-neat"></div>
                     <div id="tdee-bar-eat" class="obs-s-seg obs-s-eat"></div>
+                    <div id="tdee-bar-tef" class="obs-s-seg obs-s-tef"></div>
                   </div>
 
                   <div class="obs-tdee-legend">
@@ -286,6 +289,11 @@
                       <span class="obs-tdee-lbl"><i class="swatch sw-indigo"></i>Basal (BMR)</span>
                       <strong id="tdee-bmr-val">—</strong>
                       <span id="tdee-bmr-meta" class="obs-muted">—</span>
+                    </div>
+                    <div class="obs-tdee-item">
+                      <span class="obs-tdee-lbl"><i class="swatch sw-violet"></i>Base 24h (est.)</span>
+                      <strong id="tdee-post-val">—</strong>
+                      <span id="tdee-post-meta" class="obs-muted">—</span>
                     </div>
                     <div class="obs-tdee-item">
                       <span class="obs-tdee-lbl"><i class="swatch sw-sky"></i>Pasos (NEAT)</span>
@@ -297,14 +305,20 @@
                       <strong id="tdee-eat-val">—</strong>
                       <span id="tdee-eat-meta" class="obs-muted">—</span>
                     </div>
+                    <div class="obs-tdee-item">
+                      <span class="obs-tdee-lbl"><i class="swatch sw-amber"></i>Digestión TEF (est.)</span>
+                      <strong id="tdee-tef-val">—</strong>
+                      <span id="tdee-tef-meta" class="obs-muted">—</span>
+                    </div>
                   </div>
 
                   <div id="tdee-sessions-list" class="obs-eat-list"></div>
                   <p id="tdee-stim-warn" class="obs-source-alert" hidden></p>
 
                   <details class="obs-disclosure">
-                    <summary>Base científica y margen de error (±15 %)</summary>
+                    <summary id="tdee-caveat-summary">Base científica, margen de error (RSS) y contraste reloj</summary>
                     <p id="tdee-caveat-text" class="obs-caveat-mini"></p>
+                    <p id="tdee-watch-compare" class="obs-caveat-mini" hidden></p>
                   </details>
 
                   <details class="obs-disclosure">

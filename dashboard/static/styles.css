@@ -1941,6 +1941,10 @@ h3 {
   background: var(--indigo);
 }
 
+.obs-s-post {
+  background: var(--violet);
+}
+
 .obs-s-neat {
   background: var(--sky);
 }
@@ -1949,9 +1953,13 @@ h3 {
   background: var(--emerald);
 }
 
+.obs-s-tef {
+  background: var(--amber);
+}
+
 .obs-tdee-legend {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
   gap: 0.65rem;
 }
 

@@ -756,12 +756,17 @@ function renderKpis(data) {
   const tSub = document.getElementById("p-trote-sub");
   const tStats = document.getElementById("p-trote-stats");
   if (dayActs.length && tHead && tStats) {
-    const totalDur = dayActs.reduce((acc, a) => acc + (a.duration_s || 0), 0);
-    const totalCals = dayActs.reduce((acc, a) => acc + (a.calories || 0), 0);
+    const totalDur = dayActs.reduce((acc, a) => acc + (a.recording_s || a.duration_s || 0), 0);
+    const rawCals = dayActs.reduce((acc, a) => acc + (a.calories || 0), 0);
+    const auditedCals = dayEnergy ? dayEnergy.eat_kcal : rawCals;
+    const calTxt =
+      dayEnergy && dayEnergy.eat_raw_kcal != null && dayEnergy.eat_raw_kcal !== auditedCals
+        ? `${auditedCals} kcal (reloj ${dayEnergy.eat_raw_kcal}*)`
+        : `${auditedCals} kcal*`;
     const topPeak = Math.max(...dayActs.map((a) => a.hr_max || 0));
     const names = dayActs.map((a) => a.name).slice(0, 3).join(" · ");
     if (tKicker) tKicker.textContent = `ACTIVIDAD DEL DÍA · ${fmtShortDate(row.date)}`;
-    tHead.textContent = `${dayActs.length} ${dayActs.length > 1 ? "sesiones" : "sesión"} · ${fmtSec(totalDur)} · ${totalCals} kcal*`;
+    tHead.textContent = `${dayActs.length} ${dayActs.length > 1 ? "sesiones" : "sesión"} · ${fmtSec(totalDur)} · ${calTxt}`;
     if (tSub) {
       const tdeeNote = dayEnergy ? ` · TDEE est. ${dayEnergy.tdee_kcal.toLocaleString("es-CO")} kcal` : "";
       tSub.textContent = `${names}${tdeeNote}`;
@@ -1682,23 +1687,49 @@ function renderEnergyAndLoad(data) {
     );
   }
 
-  // 2) Desglose transparente de Gasto Calórico Diario (TDEE)
+  // 2) Desglose transparente de Gasto Calórico Diario (TDEE presupuesto 24 h)
   const totalEl = document.getElementById("tdee-total-val");
   const bandEl = document.getElementById("tdee-band-line");
+  const chipEl = document.getElementById("tdee-model-chip");
+  const partialEl = document.getElementById("tdee-partial-chip");
+  const errPct = d.tdee_err_pct ?? 15;
+  const palTxt = d.pal_est != null ? `PAL ${d.pal_est.toFixed(2).replace(".", ",")}×` : "";
   if (totalEl) totalEl.textContent = d.tdee_kcal.toLocaleString("es-CO");
   if (bandEl) {
-    bandEl.textContent = `${fmtShortDate(d.date)} · Rango realista ±15 %: ${d.tdee_low_kcal.toLocaleString(
+    const partialNote = d.is_partial_day
+      ? ` · BMR 24 h + actividad parcial${d.partial_cutoff_hhmm ? ` hasta ${d.partial_cutoff_hhmm}` : ""}`
+      : "";
+    bandEl.textContent = `${fmtShortDate(d.date)} · Rango RSS ±${errPct} %: ${d.tdee_low_kcal.toLocaleString(
       "es-CO"
-    )} – ${d.tdee_high_kcal.toLocaleString("es-CO")} kcal`;
+    )} – ${d.tdee_high_kcal.toLocaleString("es-CO")} kcal${partialNote}`;
+  }
+  if (chipEl) {
+    chipEl.textContent = palTxt ? `${palTxt} · ±${errPct} % RSS` : "Presupuesto 24 h";
+  }
+  if (partialEl) {
+    if (d.is_partial_day) {
+      partialEl.textContent = d.partial_cutoff_hhmm
+        ? `Día en curso (hasta ${d.partial_cutoff_hhmm})`
+        : "Día en curso";
+      partialEl.hidden = false;
+    } else {
+      partialEl.hidden = true;
+    }
   }
 
+  const postKcal = d.neat_postural_kcal ?? 0;
+  const tefKcal = d.tef_kcal ?? 0;
   const tot = Math.max(1, d.tdee_kcal);
   const bBmr = document.getElementById("tdee-bar-bmr");
+  const bPost = document.getElementById("tdee-bar-post");
   const bNeat = document.getElementById("tdee-bar-neat");
   const bEat = document.getElementById("tdee-bar-eat");
+  const bTef = document.getElementById("tdee-bar-tef");
   if (bBmr) bBmr.style.width = `${((d.bmr_kcal / tot) * 100).toFixed(1)}%`;
+  if (bPost) bPost.style.width = `${((postKcal / tot) * 100).toFixed(1)}%`;
   if (bNeat) bNeat.style.width = `${((d.neat_kcal / tot) * 100).toFixed(1)}%`;
   if (bEat) bEat.style.width = `${((d.eat_kcal / tot) * 100).toFixed(1)}%`;
+  if (bTef) bTef.style.width = `${((tefKcal / tot) * 100).toFixed(1)}%`;
 
   const setTxt = (id, txt) => {
     const n = document.getElementById(id);
@@ -1706,48 +1737,105 @@ function renderEnergyAndLoad(data) {
   };
   setTxt("tdee-bmr-val", `${d.bmr_kcal.toLocaleString("es-CO")} kcal`);
   setTxt("tdee-bmr-meta", `Mifflin-St Jeor (${d.age_years} años)`);
+  setTxt("tdee-post-val", `${postKcal.toLocaleString("es-CO")} kcal`);
+  setTxt(
+    "tdee-post-meta",
+    `${(d.awake_nonamb_h ?? 0).toFixed(1)}h desp. no-amb. · sueño ${(d.sleep_h_used ?? 7.5).toFixed(1)}h${
+      d.sleep_assumed ? " (est.)" : ""
+    }`
+  );
   setTxt("tdee-neat-val", `${d.neat_kcal.toLocaleString("es-CO")} kcal`);
   setTxt(
     "tdee-neat-meta",
     d.steps_in_workouts_est > 0
       ? `${d.steps_total.toLocaleString("es-CO")} − ${d.steps_in_workouts_est.toLocaleString(
           "es-CO"
-        )} entreno = ${d.steps_neat_net.toLocaleString("es-CO")} netos × ${d.kcal_per_step}`
-      : `${d.steps_total.toLocaleString("es-CO")} pasos × ${d.kcal_per_step} kcal/paso`
+        )} entreno = ${d.steps_neat_net.toLocaleString("es-CO")} × ${d.kcal_per_step}`
+      : `${d.steps_total.toLocaleString("es-CO")} pasos × ${d.kcal_per_step}`
   );
-  setTxt("tdee-eat-val", `${d.eat_kcal.toLocaleString("es-CO")} kcal*`);
+  const eatSuffix = d.eat_raw_kcal != null && d.eat_raw_kcal !== d.eat_kcal ? " kcal" : " kcal*";
+  setTxt("tdee-eat-val", `${d.eat_kcal.toLocaleString("es-CO")}${eatSuffix}`);
+  if (d.eat_sessions.length) {
+    const metBit =
+      d.eat_met_ref_low != null && d.eat_met_ref_high != null
+        ? ` · Ref. MET ${d.eat_met_ref_low}–${d.eat_met_ref_high}`
+        : "";
+    setTxt("tdee-eat-meta", `${d.eat_sessions.length} sesión(es)${metBit}`);
+  } else {
+    setTxt("tdee-eat-meta", "Sin sesiones registradas");
+  }
+  setTxt("tdee-tef-val", `${tefKcal.toLocaleString("es-CO")} kcal`);
   setTxt(
-    "tdee-eat-meta",
-    d.eat_sessions.length ? `${d.eat_sessions.length} sesión(es) registradas` : "Sin sesiones registradas"
+    "tdee-tef-meta",
+    d.tef_source === "intake" ? "10 % de ingesta registrada" : "~10 % equilibrio (Westerterp)"
   );
 
-  // Lista sesión por sesión
+  // Lista sesión por sesión (muestra saneamiento, duración grabada vs movimiento y perfil de origen)
   const sessBox = document.getElementById("tdee-sessions-list");
   if (sessBox) {
     if (d.eat_sessions.length) {
       sessBox.replaceChildren(
-        ...d.eat_sessions.map((s) =>
-          el("span", { class: "obs-eat-pill" }, [
-            el("strong", { text: `${s.calories} kcal*` }),
-            ` ${s.name} (${fmtSec(s.duration_s)})`,
-          ])
-        )
+        ...d.eat_sessions.map((s) => {
+          const recS = s.recording_s || s.duration_s || 0;
+          const movS = s.moving_s || s.duration_s || 0;
+          const durTxt =
+            recS > 0 && movS > 0 && Math.abs(recS - movS) / recS > 0.15
+              ? `${fmtSec(movS)} mov / ${fmtSec(recS)} grab.`
+              : fmtSec(recS || movS);
+          const calLabel =
+            s.calories_raw != null && s.calories_raw !== s.calories
+              ? `${s.calories} kcal (reloj ${s.calories_raw}*)`
+              : `${s.calories} kcal*`;
+          const mismatchTag = s.sex_profile_mismatch ? " · ⚠ perfil origen" : "";
+          const artTag =
+            s.audit_reason === "sleep_overlap_phantom"
+              ? " · artefacto sueño"
+              : s.audit_reason === "walk_paused_artifact"
+              ? " · pausa larga"
+              : "";
+          return el("span", { class: "obs-eat-pill" }, [
+            el("strong", { text: calLabel }),
+            ` ${s.name} (${durTxt}${artTag}${mismatchTag})`,
+          ]);
+        })
       );
     } else {
       sessBox.replaceChildren(
-        el("span", { class: "obs-muted", text: "Sin sesiones de ejercicio ese día (gasto = BMR + pasos netos)." })
+        el("span", { class: "obs-muted", text: "Sin sesiones de ejercicio ese día (BMR + base 24 h + pasos + TEF)." })
       );
     }
   }
 
   const stimWarnEl = document.getElementById("tdee-stim-warn");
   if (stimWarnEl) {
-    if (d.eat_stim_warning) {
-      stimWarnEl.textContent = d.eat_stim_warning;
+    const notes = Array.isArray(d.eat_audit_notes) && d.eat_audit_notes.length
+      ? d.eat_audit_notes
+      : d.eat_stim_warning
+      ? [d.eat_stim_warning]
+      : [];
+    if (notes.length) {
+      stimWarnEl.textContent = notes.join(" · ");
       stimWarnEl.hidden = false;
     } else {
       stimWarnEl.hidden = true;
       stimWarnEl.textContent = "";
+    }
+  }
+
+  const watchCmpEl = document.getElementById("tdee-watch-compare");
+  if (watchCmpEl) {
+    if (d.watch_active_cal != null) {
+      const modelActive = d.neat_kcal + d.eat_kcal;
+      const diff = d.watch_active_cal - modelActive;
+      watchCmpEl.textContent = `[contraste reloj · error wearable 27–93 %, Shcherbina 2017 / O'Driscoll 2020] Amazfit Bip 6 reportó ${d.watch_active_cal.toLocaleString(
+        "es-CO"
+      )} kcal activas diarias frente a ${modelActive.toLocaleString("es-CO")} kcal (pasos netos + EAT auditado; Δ ${
+        diff >= 0 ? "+" : ""
+      }${diff} kcal).`;
+      watchCmpEl.hidden = false;
+    } else {
+      watchCmpEl.hidden = true;
+      watchCmpEl.textContent = "";
     }
   }
 }

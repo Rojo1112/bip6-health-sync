@@ -20,7 +20,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from common_utils import atomic_write_text, strip_gps  # noqa: E402
-from dashboard.algorithms import build_algorithm_audit  # noqa: E402
+from dashboard.algorithms import _load_stream_map, build_algorithm_audit  # noqa: E402
 
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -464,13 +464,285 @@ def save_athlete_profile(data_dir: Path, payload: dict[str, Any]) -> dict[str, A
     return load_athlete_profile(data_dir)
 
 
+def _hhmm_to_minutes(hhmm: str | None) -> int | None:
+    if not hhmm:
+        return None
+    s = str(hhmm).strip()
+    if not TIME_HHMM_RE.match(s):
+        return None
+    h_s, m_s = s.split(":", 1)
+    return int(h_s) * 60 + int(m_s)
+
+
+def _detect_walk_artifact(
+    act: dict[str, Any],
+    sleep_start_rel: int | None = None,
+    sleep_end_rel: int | None = None,
+) -> str | None:
+    """Detecta grabaciones Walk fantasma (solapadas con sueno o pausadas >1 h con velocidad <0,6 km/h)."""
+    if str(act.get("type") or "") != "Walk":
+        return None
+    recording_s = max(
+        int(act.get("recording_s") or 0),
+        int(act.get("duration_s") or 0),
+        int(act.get("moving_s") or 0),
+    )
+    if recording_s < 1800:
+        return None
+    dist_m = float(act.get("distance_m") or 0.0)
+    avg_speed_kmh = (dist_m / 1000.0) / (recording_s / 3600.0) if recording_s > 0 else 0.0
+    hr_avg = _safe_num(act.get("hr_avg"))
+
+    if sleep_start_rel is not None and sleep_end_rel is not None and avg_speed_kmh < 0.6:
+        act_s = _hhmm_to_minutes(act.get("time_hhmm"))
+        if act_s is not None:
+            act_e = act_s + (recording_s / 60.0)
+            ov1 = max(0.0, min(act_e, float(sleep_end_rel)) - max(float(act_s), float(sleep_start_rel)))
+            ov2 = max(0.0, min(act_e - 1440.0, float(sleep_end_rel)) - max(float(act_s) - 1440.0, float(sleep_start_rel)))
+            if max(ov1, ov2) >= 30.0:
+                return "sleep_overlap_phantom"
+
+    if recording_s >= 7200 and avg_speed_kmh < 0.25 and (hr_avg is not None and hr_avg < 75.0):
+        return "sleep_overlap_phantom"
+
+    if recording_s >= 3600 and avg_speed_kmh < 0.6 and dist_m < 1500.0:
+        return "walk_paused_artifact"
+
+    return None
+
+
+def _keytel_gross_kcal_per_min(hr: float, weight_kg: float, age_years: int, sex: str) -> float:
+    """Ecuacion de Keytel et al. (2005, J Sports Sci) en kcal/min brutas desde FC, peso, edad y sexo."""
+    if sex == "female":
+        kj_min = -20.4022 + 0.4472 * hr - 0.1263 * weight_kg + 0.0740 * age_years
+    else:
+        kj_min = -55.0969 + 0.6309 * hr + 0.1988 * weight_kg + 0.2017 * age_years
+    return max(0.0, kj_min / 4.184)
+
+
+def _audit_activity_eat(
+    act: dict[str, Any],
+    *,
+    weight_kg: float,
+    age_years: int,
+    sex: str,
+    bmr_per_min: float,
+    met_ranges: dict[str, tuple[float, float]],
+    stim_affected: bool,
+    data_dir: Path | None,
+    walk_artifact: str | None = None,
+) -> dict[str, Any]:
+    """Audita el gasto neto (EAT) de una sesion usando streams 1 Hz, ACSM, Compendium 2024 y detector de perfil."""
+    raw_c = int(round(float(act.get("calories") or 0)))
+    atype = str(act.get("type") or "Workout")
+    moving_s = int(act.get("moving_s") or act.get("duration_s") or 0)
+    recording_s = int(act.get("recording_s") or act.get("duration_s") or moving_s)
+    if recording_s < moving_s:
+        recording_s = moving_s
+    dur_s = int(act.get("duration_s") or moving_s or recording_s)
+    dist_m = float(act.get("distance_m") or 0.0)
+    dist_km = dist_m / 1000.0
+    aid = str(act.get("id") or "")
+
+    # Artefacto de caminata grabada durante el sueno: 0 kcal de ejercicio (no sumar calorias dormido)
+    if walk_artifact == "sleep_overlap_phantom":
+        return {
+            "id": aid,
+            "name": act.get("name") or atype,
+            "type": atype,
+            "time_hhmm": act.get("time_hhmm") or "",
+            "duration_s": dur_s,
+            "moving_s": moving_s,
+            "recording_s": recording_s,
+            "calories": 0,
+            "calories_raw": raw_c,
+            "met_low": 0,
+            "met_high": 0,
+            "audit_reason": "sleep_overlap_phantom",
+            "stim_affected": False,
+            "sex_profile_mismatch": False,
+            "regime_ref_kcal": None,
+            "regime_gap_kcal": 0.0,
+        }
+
+    mlo, mhi = met_ranges.get(atype, (3.5, 6.0))
+    stop_s_meta = max(0, recording_s - moving_s)
+    stand_net_meta = 0.35 * weight_kg * (stop_s_meta / 3600.0)
+
+    if atype == "Walk":
+        # En Walk, Compendium (2,8-3,8 MET) aplica solo al tiempo en movimiento; parado se modela a ~0,35 MET netos.
+        met_lo = max(0.0, (mlo - 1.0) * weight_kg * (moving_s / 3600.0)) + stand_net_meta
+        met_hi = max(0.0, (mhi - 1.0) * weight_kg * (moving_s / 3600.0)) + stand_net_meta
+    else:
+        # En WeightTraining (Compendium 02054/02050) y deportes continuos, los MET ya cubren icu_recording_time.
+        met_lo = max(0.0, (mlo - 1.0) * weight_kg * (recording_s / 3600.0))
+        met_hi = max(0.0, (mhi - 1.0) * weight_kg * (recording_s / 3600.0))
+
+    st_map = _load_stream_map(data_dir, aid) if (data_dir and aid) else {}
+    t_arr = st_map.get("time") if isinstance(st_map.get("time"), list) else None
+    hr_arr = st_map.get("heartrate") if isinstance(st_map.get("heartrate"), list) else None
+    v_arr = st_map.get("velocity_smooth") if isinstance(st_map.get("velocity_smooth"), list) else None
+    cad_arr = st_map.get("cadence") if isinstance(st_map.get("cadence"), list) else None
+
+    # Detector simetrico de perfil de sexo opuesto en origen (0,80 * Keytel opuesto): solo alerta (Opcion A), sin sobrescribir.
+    sex_profile_mismatch = False
+    regime_ref_kcal: int | None = None
+    regime_gap_kcal = 0.0
+    km_mov_net: float | None = None
+    st_stop_s = 0.0
+    st_mov_s = 0.0
+    if t_arr and hr_arr and len(t_arr) == len(hr_arr) and len(t_arr) >= 2:
+        w_src = float(act.get("icu_weight") or weight_kg)
+        opp_sex = "female" if sex == "male" else "male"
+        k08_own = 0.0
+        k08_opp = 0.0
+        hr_valid_samples = 0
+        has_motion_stream = (
+            atype == "Walk"
+            and ((v_arr is not None and len(v_arr) == len(t_arr)) or (cad_arr is not None and len(cad_arr) == len(t_arr)))
+        )
+        if has_motion_stream:
+            km_mov_net = 0.0
+        for i in range(1, len(t_arr)):
+            ti = t_arr[i]
+            tp = t_arr[i - 1]
+            if not (isinstance(ti, (int, float)) and isinstance(tp, (int, float))):
+                continue
+            dt = float(ti) - float(tp)
+            if not (0.0 < dt <= 5.0):
+                continue
+            hr = hr_arr[i]
+            hr_ok = isinstance(hr, (int, float)) and 30.0 < float(hr) < 240.0
+            if hr_ok:
+                hr_f = float(hr)
+                hr_valid_samples += 1
+                k08_own += 0.80 * _keytel_gross_kcal_per_min(hr_f, w_src, age_years, sex) * (dt / 60.0)
+                k08_opp += 0.80 * _keytel_gross_kcal_per_min(hr_f, w_src, age_years, opp_sex) * (dt / 60.0)
+            if has_motion_stream and km_mov_net is not None:
+                stopped = False
+                if v_arr is not None and isinstance(v_arr[i], (int, float)):
+                    stopped = float(v_arr[i]) <= 0.3
+                elif cad_arr is not None and isinstance(cad_arr[i], (int, float)):
+                    stopped = float(cad_arr[i]) <= 0.0
+                if stopped:
+                    st_stop_s += dt
+                else:
+                    st_mov_s += dt
+                    if hr_ok:
+                        gross_m = _keytel_gross_kcal_per_min(float(hr), weight_kg, age_years, sex)
+                        km_mov_net += max(0.0, gross_m - bmr_per_min) * (dt / 60.0)
+
+        if (
+            recording_s >= 60
+            and hr_valid_samples >= 30
+            and raw_c > 0
+            and k08_opp > 5.0
+            and k08_own > 5.0
+        ):
+            err_opp = abs(raw_c - k08_opp) / k08_opp
+            ratio_own = raw_c / k08_own
+            diverges = (ratio_own <= 0.68) if sex == "male" else (ratio_own >= 1.35)
+            if err_opp <= 0.12 and diverges:
+                sex_profile_mismatch = True
+                regime_ref_kcal = int(round(k08_own))
+                regime_gap_kcal = abs(k08_own - raw_c)
+
+    # Saneamiento quirurgico de EAT segun deporte y evidencia disponible
+    audit_reason: str | None = None
+    if atype == "Walk":
+        # ACSM neto caminando: 0,50 kcal/kg/km (0% plano) a 1,40 kcal/kg/km (+10% cuesta)
+        acsm_0 = 0.50 * weight_kg * dist_km
+        acsm_10 = 1.40 * weight_kg * dist_km
+        if walk_artifact == "walk_paused_artifact":
+            # Grabacion olvidada/pausada >1 h con <0,6 km/h: no asumir horas "de pie continuo"; solo distancia real + <=15 min de pie.
+            capped_stop_s = min(st_stop_s if st_stop_s > 0 else float(recording_s), 900.0)
+            stand_cap = 0.35 * weight_kg * (capped_stop_s / 3600.0)
+            mov_base = (
+                min(max(km_mov_net, acsm_0), acsm_10)
+                if (km_mov_net is not None and dist_m >= 50.0)
+                else (0.5 * (acsm_0 + acsm_10) if dist_m >= 50.0 else 0.0)
+            )
+            c_est = mov_base + stand_cap
+            met_lo = acsm_0
+            met_hi = acsm_10 + stand_cap
+            base_reason = "walk_paused_artifact"
+        elif km_mov_net is not None and (st_mov_s + st_stop_s) >= 30.0:
+            stand_net = 0.35 * weight_kg * (st_stop_s / 3600.0)
+            if dist_m >= 50.0:
+                c_est = min(max(km_mov_net, acsm_0), acsm_10) + stand_net
+            else:
+                c_est = min(max(km_mov_net + stand_net, met_lo), met_hi)
+            base_reason = "walk_stopped_filtered"
+        else:
+            raw_mov_prop = (raw_c * (moving_s / max(1.0, float(recording_s)))) if raw_c > 0 else None
+            if dist_m >= 50.0:
+                mov_est = (
+                    min(max(raw_mov_prop, acsm_0), acsm_10)
+                    if raw_mov_prop is not None
+                    else 0.5 * (acsm_0 + acsm_10)
+                )
+                c_est = mov_est + stand_net_meta
+            else:
+                c_est = (
+                    min(max(raw_mov_prop + stand_net_meta, met_lo), met_hi)
+                    if raw_mov_prop is not None
+                    else 0.5 * (met_lo + met_hi)
+                )
+            base_reason = "walk_fallback_bounded"
+        if stim_affected and c_est > met_hi:
+            c_est = met_hi
+            base_reason = "walk_stim_cap"
+        audited_c = int(round(c_est))
+        if audited_c != raw_c:
+            audit_reason = base_reason
+    elif atype == "WeightTraining":
+        if stim_affected and raw_c > 0:
+            audited_c = int(round(0.5 * (met_lo + met_hi)))
+            audit_reason = "stim_met_mid"
+        elif raw_c > met_hi and met_hi > 0:
+            # Guardia 1: solo tope superior en techo Compendium 2024 (6,0 MET bruto = 5,0 MET neto); nunca subir sesiones suaves.
+            audited_c = int(round(met_hi))
+            audit_reason = "met_ceiling_cap"
+        else:
+            audited_c = raw_c
+    else:
+        if stim_affected and raw_c > met_hi and met_hi > 0:
+            audited_c = int(round(met_hi))
+            audit_reason = "stim_met_cap"
+        else:
+            audited_c = raw_c
+
+    return {
+        "id": aid,
+        "name": act.get("name") or atype,
+        "type": atype,
+        "time_hhmm": act.get("time_hhmm") or "",
+        "duration_s": dur_s,
+        "moving_s": moving_s,
+        "recording_s": recording_s,
+        "calories": audited_c,
+        "calories_raw": raw_c,
+        "met_low": int(round(met_lo)),
+        "met_high": int(round(met_hi)),
+        "audit_reason": audit_reason,
+        "stim_affected": stim_affected,
+        "sex_profile_mismatch": sex_profile_mismatch,
+        "regime_ref_kcal": regime_ref_kcal,
+        "regime_gap_kcal": round(regime_gap_kcal, 1),
+    }
+
+
 def _build_energy_and_load(
     daily_series: list[dict[str, Any]],
     activities: list[dict[str, Any]],
     algorithm_audit: dict[str, Any],
     profile: dict[str, Any],
+    *,
+    data_dir: Path | None = None,
+    today_str: str | None = None,
+    latest_watch_dt: datetime | None = None,
 ) -> dict[str, Any]:
-    """Calcula EWMA aguda/cronica (Williams 2017), sRPE (Foster 2001) y TDEE neto (Mifflin-St Jeor + NEAT neto + EAT)."""
+    """Calcula EWMA aguda/cronica (Williams 2017), sRPE (Foster 2001) y TDEE con presupuesto 24 h + EAT auditado + TEF."""
     w = float(profile.get("weight_kg") or 75.0)
     h = float(profile.get("height_cm") or 175.0)
     sex = str(profile.get("sex") or "male")
@@ -498,6 +770,7 @@ def _build_energy_and_load(
     trimp_by_day: dict[str, float] = {}
     parsed_dates: list[date] = []
     daily_by_date: dict[str, dict[str, Any]] = {}
+    walk_artifacts_by_id: dict[str, str] = {}
     for d in daily_series:
         dk = d.get("date")
         if not dk:
@@ -507,11 +780,23 @@ def _build_energy_and_load(
             parsed_dates.append(date.fromisoformat(dk))
         except ValueError:
             continue
+        sl_s_rel = d.get("sleep_start_rel_min")
+        sl_e_rel = d.get("sleep_end_rel_min")
         t_sum = 0.0
         for a in acts_by_day.get(dk, []):
-            cm = cmp_by_id.get(str(a.get("id")), {})
+            aid_s = str(a.get("id") or "")
+            art = _detect_walk_artifact(a, sl_s_rel, sl_e_rel)
+            if art:
+                walk_artifacts_by_id[aid_s] = art
+                # Excluir artefactos de grabacion abierta del TRIMP/EWMA diario
+                continue
+            cm = cmp_by_id.get(aid_s, {})
             b_val = cm.get("banister_real_m")
-            t_sum += float(b_val) if isinstance(b_val, (int, float)) else float(a.get("trimp") or a.get("load") or 0.0)
+            t_sum += (
+                float(b_val)
+                if isinstance(b_val, (int, float)) and b_val > 0.0
+                else float(a.get("trimp") or a.get("load") or 0.0)
+            )
         trimp_by_day[dk] = round(t_sum, 1)
 
     lam_a = 2.0 / (7.0 + 1.0)   # 0.25
@@ -552,13 +837,15 @@ def _build_energy_and_load(
     recent_7_trimps = [trimp_by_day.get(d["date"], 0.0) for d in daily_series[-7:] if d.get("date")]
     trimp_7d_avg = round(sum(recent_7_trimps) / len(recent_7_trimps), 1) if recent_7_trimps else 0.0
 
-    # Rangos MET del Compendium 2024 (Herrmann/Ainsworth 2024) para referencia cuando un estimulante infla kcal del reloj
+    # Rangos MET del Compendium 2024 (Herrmann/Ainsworth 2024)
     met_ranges: dict[str, tuple[float, float]] = {
         "WeightTraining": (3.5, 6.0),
         "Walk": (2.8, 3.8),
         "Hike": (4.5, 6.5),
         "Run": (7.0, 10.5),
         "VirtualRun": (6.5, 9.5),
+        "Ride": (4.0, 8.0),
+        "VirtualRide": (4.0, 8.0),
         "Swim": (5.5, 8.5),
     }
 
@@ -573,57 +860,147 @@ def _build_energy_and_load(
             ref_d = datetime.now().astimezone().date()
         age_d = _age_on_date(birth_date, ref_d) or age_fallback
         bmr_kcal = int(round(10.0 * w + 6.25 * h - 5.0 * age_d + (5.0 if sex == "male" else -161.0)))
+        bmr_per_min = bmr_kcal / 1440.0
+
+        prev_cal_str = (ref_d - timedelta(days=1)).isoformat()
+        j = d.get("journal") if isinstance(d.get("journal"), dict) else {}
+        prev_row = daily_by_date.get(prev_cal_str, {})
+        prev_j = prev_row.get("journal") if isinstance(prev_row.get("journal"), dict) else {}
+        stim_info_today = _classify_stimulant_formula(str(j.get("preworkout") or ""), str(j.get("notes") or ""))
+        stim_info_prev = _classify_stimulant_formula(str(prev_j.get("preworkout") or ""), str(prev_j.get("notes") or ""))
+        stim_today = stim_info_today["is_multi_stim"]
+        stim_prev = stim_info_prev["is_multi_stim"]
+        pre_min_today = _hhmm_to_minutes(j.get("preworkout_time"))
 
         day_acts = acts_by_day.get(dk, [])
         eat_sessions: list[dict[str, Any]] = []
         eat_kcal = 0
+        eat_raw_kcal = 0
         eat_met_lo = 0.0
         eat_met_hi = 0.0
         steps_in_workouts_est = 0
         total_workout_min = 0.0
+        total_wkt_rec_s = 0
         has_strength_today = False
+        any_stim_affected = False
+        any_sex_mismatch = False
+        regime_gap_total = 0.0
+        regime_ref_total = 0
+
         for a in day_acts:
-            cals = int(round(float(a.get("calories") or 0)))
-            eat_kcal += cals
-            dur_s = int(a.get("duration_s") or 0)
-            dur_h = dur_s / 3600.0
-            total_workout_min += dur_s / 60.0
             atype = str(a.get("type") or "Workout")
             if atype == "WeightTraining":
                 has_strength_today = True
-            mlo, mhi = met_ranges.get(atype, (3.5, 6.0))
-            # Coste neto aproximado Compendium 2024: (MET - 1) * peso_kg * horas
-            eat_met_lo += max(0.0, (mlo - 1.0) * w * dur_h)
-            eat_met_hi += max(0.0, (mhi - 1.0) * w * dur_h)
+            act_min = _hhmm_to_minutes(a.get("time_hhmm"))
+            # Guardia 2: aplicar confusor multi-estimulante solo a sesiones posteriores a la toma (-15 min tolerancia).
+            stim_affected = bool(
+                stim_today
+                and (pre_min_today is None or act_min is None or act_min >= pre_min_today - 15)
+            )
+            w_art = walk_artifacts_by_id.get(str(a.get("id") or ""))
+            sess = _audit_activity_eat(
+                a,
+                weight_kg=w,
+                age_years=age_d,
+                sex=sex,
+                bmr_per_min=bmr_per_min,
+                met_ranges=met_ranges,
+                stim_affected=stim_affected,
+                data_dir=data_dir,
+                walk_artifact=w_art,
+            )
+            eat_sessions.append(sess)
+            eat_kcal += sess["calories"]
+            eat_raw_kcal += sess["calories_raw"]
+            eat_met_lo += sess["met_low"]
+            eat_met_hi += sess["met_high"]
+            # Artefactos fantasma no restan tiempo despierto no-ambulatorio ni pasos reales del dia
+            if w_art == "sleep_overlap_phantom":
+                continue
+            if w_art == "walk_paused_artifact":
+                dist_a = float(a.get("distance_m") or 0.0)
+                steps_in_workouts_est += int(round(dist_a / 0.75)) if dist_a > 0 else 0
+                total_wkt_rec_s += min(sess["recording_s"], 900)
+                continue
+            total_workout_min += sess["recording_s"] / 60.0
+            total_wkt_rec_s += sess["recording_s"]
+            if sess["stim_affected"]:
+                any_stim_affected = True
+            if sess["sex_profile_mismatch"]:
+                any_sex_mismatch = True
+                regime_gap_total += sess["regime_gap_kcal"]
+                regime_ref_total += sess["regime_ref_kcal"] or sess["calories_raw"]
+            else:
+                regime_ref_total += sess["calories"]
 
-            # Evitar doble conteo de pasos en sesiones de trote o caminata usando cadence_spm real (ya x2)
+            # Evitar doble conteo de pasos en sesiones de trote o caminata usando cadence_spm real
             if atype in ("Run", "VirtualRun", "Walk", "Hike"):
                 cad_spm = _safe_num(a.get("cadence_spm"))
-                if cad_spm is None:
-                    raw_c = _safe_num(a.get("cadence_avg"))
-                    cad_spm = (raw_c * 2.0 if (raw_c and raw_c < 120) else raw_c)
                 spm_total = cad_spm or (155.0 if "Run" in atype else 105.0)
-                steps_in_workouts_est += int(round((dur_s / 60.0) * spm_total))
-            eat_sessions.append(
-                {
-                    "id": a.get("id"),
-                    "name": a.get("name") or atype,
-                    "type": atype,
-                    "time_hhmm": a.get("time_hhmm") or "",
-                    "duration_s": dur_s,
-                    "calories": cals,
-                }
-            )
+                steps_in_workouts_est += int(round((sess["moving_s"] / 60.0) * spm_total))
 
         steps_total = int(d.get("steps") or 0)
         steps_neat_net = max(0, steps_total - steps_in_workouts_est)
-        neat_kcal = int(round(steps_neat_net * kcal_per_step))
-        tdee_kcal = bmr_kcal + neat_kcal + eat_kcal
-        tdee_low = int(round(tdee_kcal * 0.85))
-        tdee_high = int(round(tdee_kcal * 1.15))
+        neat_steps_kcal = int(round(steps_neat_net * kcal_per_step))
+
+        # Presupuesto estricto de 24 h (Black 1996; Levine 2002):
+        # - Sueno: -5 % sobre BMR/h (~0,95 MET); fallback 7,5 h si no hay registro
+        # - Horas despierto no-ambulatorias: +15 % sobre BMR/h (~75 % sentado + 25 % pie/aseo, sin doble conteo de pasos/entreno)
+        sl_min_raw = d.get("sleep_net_min")
+        has_sleep = isinstance(sl_min_raw, (int, float)) and float(sl_min_raw) > 0
+        sleep_h = (float(sl_min_raw) / 60.0) if has_sleep else 7.5
+        wkt_rec_h = total_wkt_rec_s / 3600.0
+        walk_neat_h = (steps_neat_net / 100.0) / 60.0
+        awake_nonamb_h = max(0.0, 24.0 - sleep_h - wkt_rec_h - walk_neat_h)
+        bmr_h = bmr_kcal / 24.0
+        neat_postural_kcal = max(0, int(round(0.15 * bmr_h * awake_nonamb_h - 0.05 * bmr_h * sleep_h)))
+
+        # Efecto termico de los alimentos (Westerterp 2004): 10 % de ingesta si existe; /0,90 bajo equilibrio estimado
+        kcal_in = j.get("kcal_intake")
+        pre_tef = bmr_kcal + neat_postural_kcal + neat_steps_kcal + eat_kcal
+        if isinstance(kcal_in, (int, float)) and float(kcal_in) >= 0.0:
+            tef_kcal = int(round(0.10 * float(kcal_in)))
+            tef_source = "intake"
+        else:
+            tef_kcal = int(round(pre_tef / 0.90 - pre_tef))
+            tef_source = "equilibrium"
+
+        tdee_kcal = pre_tef + tef_kcal
+        pal_est = round(tdee_kcal / max(1, bmr_kcal), 2)
+
+        # Banda de incertidumbre propagada por componente (RSS) con piso minimo >=10 % (Frankenfield 2005)
+        err_bmr = 0.10 * bmr_kcal
+        err_post = 0.50 * neat_postural_kcal
+        err_steps = 0.20 * neat_steps_kcal
+        err_tef = 0.25 * tef_kcal
+        if eat_kcal > 0 or regime_gap_total > 0:
+            err_eat = (
+                max(0.25 * eat_kcal, 0.50 * max(0.0, eat_met_hi - eat_met_lo))
+                + 0.50 * regime_gap_total
+                + (0.15 * eat_kcal if any_stim_affected else 0.0)
+            )
+        else:
+            err_eat = 0.0
+        rss_err = math.sqrt(err_bmr**2 + err_post**2 + err_steps**2 + err_tef**2 + err_eat**2)
+        tdee_err = max(rss_err, 0.10 * tdee_kcal)
+        tdee_err_pct = int(round((tdee_err / max(1, tdee_kcal)) * 100.0))
+        tdee_low = int(round(tdee_kcal - tdee_err))
+        tdee_high = int(round(tdee_kcal + tdee_err))
+
+        # Dia parcial en curso (hoy): BMR cubre 24 h pero pasos/sesiones llegan hasta el ultimo corte
+        is_partial_day = bool(today_str and dk == today_str)
+        partial_cutoff_hhmm: str | None = None
+        if is_partial_day:
+            candidates_hhmm = [str(d.get("watch_snapshot_hhmm") or "")]
+            if latest_watch_dt and latest_watch_dt.date().isoformat() == dk:
+                candidates_hhmm.append(latest_watch_dt.strftime("%H:%M"))
+            for s in eat_sessions:
+                if s.get("time_hhmm"):
+                    candidates_hhmm.append(str(s["time_hhmm"]))
+            valid_hhmm = [x for x in candidates_hhmm if TIME_HHMM_RE.match(x)]
+            partial_cutoff_hhmm = max(valid_hhmm) if valid_hhmm else None
 
         trimp_day = trimp_by_day.get(dk, 0.0)
-        prev_cal_str = (ref_d - timedelta(days=1)).isoformat()
         trimp_prev = trimp_by_day.get(prev_cal_str, 0.0)
         trimp_2d = round(trimp_day + trimp_prev, 1)
 
@@ -666,13 +1043,6 @@ def _build_energy_and_load(
                 strain_zone = "Descarga / reposo"
                 strain_level = "info"
 
-        j = d.get("journal") if isinstance(d.get("journal"), dict) else {}
-        prev_row = daily_by_date.get(prev_cal_str, {})
-        prev_j = prev_row.get("journal") if isinstance(prev_row.get("journal"), dict) else {}
-        stim_info_today = _classify_stimulant_formula(str(j.get("preworkout") or ""), str(j.get("notes") or ""))
-        stim_info_prev = _classify_stimulant_formula(str(prev_j.get("preworkout") or ""), str(prev_j.get("notes") or ""))
-        stim_today = stim_info_today["is_multi_stim"]
-        stim_prev = stim_info_prev["is_multi_stim"]
         stim_confounder = bool((stim_today and trimp_day > 0) or (stim_prev and trimp_prev > 0))
 
         # Pista primaria sRPE = minutos x RPE (Foster 2001 / Scott 2016) para fuerza o dias con estimulante
@@ -705,14 +1075,20 @@ def _build_energy_and_load(
                 else ""
             )
         )
-        stim_note = (
-            " ⚠ Multi-estimulante (cafeína alta + yohimbina/TeaCrine; Barnes 2022 / He 2017) infló el pulso y las kcal* del reloj."
-            if stim_confounder
-            else ""
-        )
+        if stim_today and trimp_day > 0:
+            stim_note = (
+                " ⚠ Multi-estimulante hoy (cafeína alta + yohimbina/TeaCrine; Barnes 2022 / He 2017) "
+                "eleva el pulso y sesga las kcal* crudas del reloj."
+            )
+        elif stim_prev and trimp_prev > 0:
+            stim_note = (
+                " ⚠ El TRIMP de ayer lleva sesgo multi-estimulante; hoy (>20 h) la teacrina residual "
+                "no altera significativamente la FC (Taylor 2016)."
+            )
+        else:
+            stim_note = ""
         strain_plain = f"{plain_base}{srpe_note}{stim_note}"
 
-        kcal_in = j.get("kcal_intake")
         prot_in = j.get("protein_g")
         water_in = j.get("water_l")
         last_meal = j.get("last_meal_time") or ""
@@ -732,13 +1108,44 @@ def _build_energy_and_load(
             )
 
         eat_stim_warning = (
-            f"⚠ Reloj reporta {eat_kcal} kcal*, posiblemente infladas por estimulante; referencia Compendium 2024 (MET neto): ~{int(round(eat_met_lo))}–{int(round(eat_met_hi))} kcal."
-            if stim_today and eat_kcal > 0
+            f"⚠ Reloj reportó {eat_raw_kcal} kcal* bajo multi-estimulante; EAT auditado a {eat_kcal} kcal "
+            f"(ref. Compendium 2024: ~{int(round(eat_met_lo))}–{int(round(eat_met_hi))} kcal)."
+            if any_stim_affected and eat_raw_kcal > 0
             else None
         )
 
+        eat_audit_notes: list[str] = []
+        if eat_stim_warning:
+            eat_audit_notes.append(eat_stim_warning)
+        elif eat_raw_kcal > 0 and eat_kcal != eat_raw_kcal:
+            reasons = {s["audit_reason"] for s in eat_sessions if s.get("audit_reason")}
+            parts_r: list[str] = []
+            if "sleep_overlap_phantom" in reasons:
+                parts_r.append("grabación Walk solapada con sueño descartada (0 kcal / 0 TRIMP)")
+            if "walk_paused_artifact" in reasons:
+                parts_r.append("caminata pausada >1 h acotada a distancia real")
+            if "walk_stopped_filtered" in reasons or "walk_fallback_bounded" in reasons:
+                parts_r.append("minutos detenidos sin pausar filtrados en caminata")
+            if "met_ceiling_cap" in reasons:
+                parts_r.append("tope techo Compendium 2024 en fuerza (6,0 MET)")
+            why_txt = f" ({'; '.join(parts_r)})" if parts_r else ""
+            eat_audit_notes.append(
+                f"EAT auditado: {eat_kcal} kcal vs {eat_raw_kcal} kcal* crudas del reloj{why_txt}."
+            )
+        if any_sex_mismatch:
+            eat_audit_notes.append(
+                f"⚠ Posible perfil de sexo opuesto en origen (Intervals/Zepp): el archivo trae {eat_raw_kcal} kcal* "
+                f"(ref. perfil local ~{regime_ref_total} kcal); no sobrescrito, incertidumbre RSS ampliada."
+            )
+
         if balance_kcal is not None:
-            if balance_kcal < -500:
+            if is_partial_day:
+                cut_bit = f" hasta las {partial_cutoff_hhmm}" if partial_cutoff_hhmm else ""
+                nutri_fb = (
+                    f"Ingesta {int(kcal_in)} kcal ({'+' if balance_kcal >= 0 else ''}{balance_kcal} kcal vs TDEE provisional "
+                    f"— día en curso{cut_bit}, espera el cierre del día para evaluar déficit/superávit).{cr_bit}"
+                )
+            elif balance_kcal < -500:
                 nutri_fb = f"Ingesta {int(kcal_in)} kcal ({balance_kcal} kcal vs TDEE estimado): déficit marcado; vigila proteína ({prot_lo}–{prot_hi} g).{cr_bit}"
             elif balance_kcal > 450:
                 nutri_fb = f"Ingesta {int(kcal_in)} kcal (+{balance_kcal} kcal vs TDEE estimado): superávit energético.{cr_bit}"
@@ -751,19 +1158,33 @@ def _build_energy_and_load(
             "date": dk,
             "age_years": age_d,
             "bmr_kcal": bmr_kcal,
+            "sleep_h_used": round(sleep_h, 2),
+            "sleep_assumed": not has_sleep,
+            "awake_nonamb_h": round(awake_nonamb_h, 2),
+            "neat_postural_kcal": neat_postural_kcal,
             "steps_total": steps_total,
             "steps_in_workouts_est": steps_in_workouts_est,
             "steps_neat_net": steps_neat_net,
             "kcal_per_step": kcal_per_step,
-            "neat_kcal": neat_kcal,
+            "neat_kcal": neat_steps_kcal,
             "eat_kcal": eat_kcal,
-            "eat_met_ref_low": int(round(eat_met_lo)) if eat_kcal > 0 else None,
-            "eat_met_ref_high": int(round(eat_met_hi)) if eat_kcal > 0 else None,
+            "eat_raw_kcal": eat_raw_kcal,
+            "eat_met_ref_low": int(round(eat_met_lo)) if eat_sessions else None,
+            "eat_met_ref_high": int(round(eat_met_hi)) if eat_sessions else None,
             "eat_stim_warning": eat_stim_warning,
+            "eat_audit_notes": eat_audit_notes,
+            "sex_profile_mismatch": any_sex_mismatch,
             "eat_sessions": eat_sessions,
+            "tef_kcal": tef_kcal,
+            "tef_source": tef_source,
             "tdee_kcal": tdee_kcal,
             "tdee_low_kcal": tdee_low,
             "tdee_high_kcal": tdee_high,
+            "tdee_err_pct": tdee_err_pct,
+            "pal_est": pal_est,
+            "is_partial_day": is_partial_day,
+            "partial_cutoff_hhmm": partial_cutoff_hhmm,
+            "watch_active_cal": d.get("watch_calories"),
             "trimp_day": trimp_day,
             "trimp_prev": trimp_prev,
             "trimp_2d": trimp_2d,
@@ -803,8 +1224,10 @@ def _build_energy_and_load(
         },
         "caveat": (
             "[límite científico] Carga: EWMA 7d/28d (Williams et al. 2017, BJSM; arranque en frío si n<28 d; ACWR no predice lesión de forma causal, Impellizzeri et al. 2020, IJSPP) "
-            "+ sRPE (Foster 2001 / Scott 2016). Calorías: BMR Mifflin-St Jeor (1990) + NEAT neto (~0,00040 kcal/kg/paso, Hall 2004 / Loftin 2010) + EAT del reloj "
-            "(error wearable 27–93 %, Shcherbina 2017 / O'Driscoll 2020 BJSM). Creatina 5 g/día (Kreider 2017; Northeast & Clifford 2021; Doma 2022; Gordji-Nejad 2024) no añade bono automático de recuperación."
+            "+ sRPE (Foster 2001 / Scott 2016). Calorías (presupuesto 24 h): BMR Mifflin-St Jeor (1990, ±10 % Frankenfield 2005) + actividad base despierto/sueño (~0,15×BMR/h no-ambulatorio, −0,05×BMR/h sueño; Black 1996 / Levine 2002) "
+            "+ pasos netos (~0,00040 kcal/kg/paso; Hall 2004 / Loftin 2010) + EAT auditado (filtra paradas en Walk con banda ACSM 0–10 % y tope Compendium 2024 6,0 MET en fuerza; error wearable 27–93 %, Shcherbina 2017 / O'Driscoll 2020 BJSM) "
+            "+ TEF (~10 % ingesta o equilibrio; Westerterp 2004). Banda propagada por RSS (piso ≥10 %); pasos intra-gym en fuerza (~20–45 kcal) no descontados sin serie por minuto. "
+            "Creatina 5 g/día (Kreider 2017; Northeast & Clifford 2021; Doma 2022) no añade bono automático de recuperación."
         ),
         "by_day": by_day,
     }
@@ -1109,11 +1532,19 @@ def build_overview(data_dir: Path) -> dict[str, Any]:
         day_key = start_local[:10] if len(start_local) >= 10 and DATE_RE.match(start_local[:10]) else None
         moving_s = _safe_int(act.get("moving_time")) or 0
         elapsed_s = _safe_int(act.get("elapsed_time")) or moving_s
+        rec_raw = _safe_int(act.get("icu_recording_time"))
+        recording_s = max(moving_s, rec_raw) if (rec_raw and rec_raw > 0) else (moving_s or elapsed_s)
         dur_s = moving_s or elapsed_s
         dist_m = _safe_num(act.get("distance")) or 0.0
         avg_spd = _safe_num(act.get("average_speed"))
         pace_s_km = round(1000.0 / avg_spd) if avg_spd and avg_spd > 0.3 else None
         load = _safe_num(act.get("icu_training_load")) or _safe_num(act.get("hr_load")) or 0.0
+        raw_cad = _safe_num(act.get("average_cadence"))
+        cadence_spm = (
+            round(raw_cad * 2.0, 1)
+            if (raw_cad is not None and 0.0 < raw_cad < 120.0)
+            else (round(raw_cad, 1) if (raw_cad is not None and raw_cad >= 120.0) else None)
+        )
         item = {
             "id": aid,
             "date": day_key,
@@ -1124,14 +1555,14 @@ def build_overview(data_dir: Path) -> dict[str, Any]:
             "duration_s": dur_s,
             "moving_s": moving_s,
             "elapsed_s": elapsed_s,
+            "recording_s": recording_s,
             "distance_m": round(dist_m, 1),
             "pace_s_km": pace_s_km,
             "hr_avg": _safe_int(act.get("average_heartrate")),
             "hr_max": _safe_int(act.get("max_heartrate")),
-            "cadence_spm": round(_safe_num(act.get("average_cadence")) * 2, 1)
-            if _safe_num(act.get("average_cadence"))
-            else None,
+            "cadence_spm": cadence_spm,
             "calories": _safe_int(act.get("calories")),
+            "icu_weight": _safe_num(act.get("icu_weight")),
             "load": round(load, 1),
             "trimp": round(_safe_num(act.get("trimp")) or 0.0, 1) if _safe_num(act.get("trimp")) else None,
             "has_stream": aid in avail_streams,
@@ -1211,6 +1642,11 @@ def build_overview(data_dir: Path) -> dict[str, Any]:
         steps_iv = _safe_int(wrow.get("steps"))
         steps_watch = (
             _safe_int(snap_pl.get("daily", {}).get("steps"))
+            if isinstance(snap_pl, dict) and isinstance(snap_pl.get("daily"), dict)
+            else None
+        )
+        watch_calories = (
+            _safe_int(snap_pl.get("daily", {}).get("calories"))
             if isinstance(snap_pl, dict) and isinstance(snap_pl.get("daily"), dict)
             else None
         )
@@ -1301,6 +1737,8 @@ def build_overview(data_dir: Path) -> dict[str, Any]:
             "ctl": round(_safe_num(wrow.get("ctl")) or 0.0, 2) if wrow else None,
             "atl": round(_safe_num(wrow.get("atl")) or 0.0, 2) if wrow else None,
             "has_watch_snapshot": snap_pl is not None,
+            "watch_calories": watch_calories,
+            "watch_snapshot_hhmm": snap_dt.strftime("%H:%M") if snap_dt else None,
             "journal": journal_entries.get(d_str),
         }
         daily_series.append(entry)
@@ -1465,6 +1903,9 @@ def build_overview(data_dir: Path) -> dict[str, Any]:
         activities_clean,
         algorithm_audit,
         athlete_profile,
+        data_dir=data_dir,
+        today_str=today_str,
+        latest_watch_dt=latest_watch_dt,
     )
 
     return {
@@ -2767,6 +3208,8 @@ def _build_executive_verdict(
             )
 
             # 3) HRV
+            prior_hrv_n = len(prior_lns)
+            prior_hrv_mature = prior_hrv_n >= 14
             hrv_status = "warn" if hrv_below_swc else ("ok" if isinstance(hrv_val, (int, float)) else "info")
             insights_d.append(
                 {
@@ -2774,13 +3217,13 @@ def _build_executive_verdict(
                     "title": "HRV autonómica (rMSSD)",
                     "value": f"{hrv_val} ms" if isinstance(hrv_val, (int, float)) else "Pendiente",
                     "delta": (
-                        f"SWC previa {p_lo_ms}–{p_hi_ms} ms (n={hrv_n})"
+                        f"SWC previa {p_lo_ms}–{p_hi_ms} ms (n={prior_hrv_n})"
                         if p_lo_ms is not None and p_hi_ms is not None
-                        else f"n={hrv_n} noches"
+                        else f"n={prior_hrv_n} noches previas"
                     ),
                     "status": hrv_status,
                     "status_label": "Bajo SWC previa" if hrv_below_swc else ("Dentro/sobre SWC" if isinstance(hrv_val, (int, float)) else "Pendiente"),
-                    "evidence": "[algoritmo validado] Plews/Buchheit · " + ("base madura" if hrv_mature else f"[límite] provisional n={hrv_n}<14"),
+                    "evidence": "[algoritmo validado] Plews/Buchheit · " + ("base madura" if prior_hrv_mature else f"[límite] provisional n={prior_hrv_n}<14"),
                     "meaning": "ln(rMSSD) estima la modulación parasimpática vagal. La banda SWC (±0,5·SD) filtra el ruido diario (~10–12 %) y se calcula sin incluir este día para evitar sesgo circular.",
                     "why": (
                         "Cayó por debajo de tu SWC previa, señal compatible con fatiga autonómica aguda."

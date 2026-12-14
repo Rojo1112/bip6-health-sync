@@ -582,6 +582,298 @@ class DashboardMetricsTests(unittest.TestCase):
             for ins in ev4["insights"]:
                 self.assertNotIn("+None", ins["why"])
 
+    def test_tdee_24h_budget_walk_filter_strength_cap_and_regime_detector(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ddir = Path(tmp)
+            (ddir / "intervals_streams").mkdir(parents=True, exist_ok=True)
+            (ddir / "watch_snapshots").mkdir(parents=True, exist_ok=True)
+
+            save_athlete_profile(
+                ddir,
+                {
+                    "weight_kg": 80.0,
+                    "height_cm": 180.0,
+                    "birth_date": "2000-01-01",
+                    "sex": "male",
+                    "creatine_daily_g": 5.0,
+                },
+            )
+            wellness = {
+                "fetched_at": "2025-04-05T20:00:00-05:00",
+                "items": [
+                    {"id": "2025-04-01", "sleepSecs": 28800, "restingHR": 58, "steps": 2000},
+                    {"id": "2025-04-02", "sleepSecs": 27000, "restingHR": 56, "steps": 4000},
+                    {"id": "2025-04-03", "sleepSecs": 27000, "restingHR": 57, "steps": 8000},
+                    {"id": "2025-04-04", "sleepSecs": 21600, "restingHR": 56, "steps": 5000},
+                    {"id": "2025-04-05", "sleepSecs": 18000, "restingHR": 64, "steps": 4500},
+                ],
+            }
+            (ddir / "intervals_wellness.json").write_text(json.dumps(wellness), encoding="utf-8")
+
+            # Actividades sinteticas cubriendo casos borde de auditoria energetica:
+            # - 04-02: WeightTraining con calorias = 0.80*Keytel_MUJER -> mismatch alerta sin sobrescribir
+            #          + Walk indoor (<50m) sin colapsar a 0 kcal + cadence >=120 sin duplicar
+            # - 04-03: Walk ANTES de pre-entreno (14:30 vs toma 15:00 -> NO stim_affected) + WeightTraining post (15:05 -> met_mid)
+            # - 04-04: WeightTraining duro sin estimulante sobre techo MET (760 -> cap) + Walk con 60% parado filtrado
+            # - 04-05: WeightTraining suave bajo met_lo (90 -> NO sube a met_lo) + ingesta registrada (TEF = 10% ingesta)
+            activities = {
+                "fetched_at": "2025-04-05T20:00:00-05:00",
+                "items": [
+                    {
+                        "id": "wt_era1_f",
+                        "start_date_local": "2025-04-02T17:00:00",
+                        "type": "WeightTraining",
+                        "name": "Pesas perfil opuesto",
+                        "moving_time": 1800,
+                        "elapsed_time": 1800,
+                        "icu_recording_time": 1800,
+                        "average_heartrate": 115,
+                        "calories": 131,  # 0.80 * Keytel_F(hr=115, w=80, age=25) ~ 131 vs Keytel_M ~ 225
+                        "icu_weight": 80.0,
+                        "trimp": 18.0,
+                    },
+                    {
+                        "id": "walk_indoor",
+                        "start_date_local": "2025-04-02T19:00:00",
+                        "type": "Walk",
+                        "name": "Caminata cinta sin dist",
+                        "moving_time": 600,
+                        "elapsed_time": 600,
+                        "icu_recording_time": 600,
+                        "distance": 10.0,  # < 50 m -> guardia MET split, NO colapsa a 0
+                        "average_cadence": 122.0,  # >=120 -> no duplicar a 244
+                        "average_heartrate": 100,
+                        "calories": 60,
+                        "trimp": 3.0,
+                    },
+                    {
+                        "id": "walk_pre_stim",
+                        "start_date_local": "2025-04-03T14:30:00",
+                        "type": "Walk",
+                        "name": "Caminata previa",
+                        "moving_time": 360,
+                        "elapsed_time": 600,
+                        "icu_recording_time": 540,
+                        "distance": 300.0,
+                        "average_heartrate": 105,
+                        "calories": 55,
+                        "trimp": 2.5,
+                    },
+                    {
+                        "id": "wt_post_stim",
+                        "start_date_local": "2025-04-03T15:05:00",
+                        "type": "WeightTraining",
+                        "name": "Pesas con multi-estimulante",
+                        "moving_time": 3000,
+                        "elapsed_time": 3100,
+                        "icu_recording_time": 3000,
+                        "average_heartrate": 138,
+                        "max_heartrate": 175,
+                        "calories": 520,
+                        "icu_training_load": 33.0,
+                        "trimp": 56.0,
+                    },
+                    {
+                        "id": "wt_heavy_cap",
+                        "start_date_local": "2025-04-04T14:00:00",
+                        "type": "WeightTraining",
+                        "name": "Pesas largas",
+                        "moving_time": 5400,
+                        "elapsed_time": 5400,
+                        "icu_recording_time": 5400,
+                        "average_heartrate": 120,
+                        "max_heartrate": 158,
+                        "calories": 760,
+                        "icu_training_load": 37.0,
+                        "trimp": 65.0,
+                    },
+                    {
+                        "id": "walk_stopped",
+                        "start_date_local": "2025-04-04T16:00:00",
+                        "type": "Walk",
+                        "name": "Caminata con paradas",
+                        "moving_time": 240,
+                        "elapsed_time": 600,
+                        "icu_recording_time": 600,
+                        "distance": 260.0,
+                        "average_heartrate": 95,
+                        "calories": 52,
+                        "trimp": 1.5,
+                    },
+                    {
+                        "id": "wt_light_no_floor",
+                        "start_date_local": "2025-04-05T14:00:00",
+                        "type": "WeightTraining",
+                        "name": "Pesas suaves",
+                        "moving_time": 1800,
+                        "elapsed_time": 2000,
+                        "icu_recording_time": 1800,
+                        "average_heartrate": 92,
+                        "calories": 90,  # por debajo de met_lo (~100): Guardia 1 -> NO subir
+                        "trimp": 6.0,
+                    },
+                ],
+            }
+            (ddir / "intervals_activities.json").write_text(json.dumps(activities), encoding="utf-8")
+
+            # Stream 1 Hz para wt_era1_f (constante 115 bpm durante 1800s)
+            (ddir / "intervals_streams" / "wt_era1_f.json").write_text(
+                json.dumps({"streams": [{"type": "time", "data": list(range(1800))}, {"type": "heartrate", "data": [115] * 1800}]}),
+                encoding="utf-8",
+            )
+            # Stream 1 Hz para walk_stopped (240s caminando 1.1 m/s + 360s quieto 0.0 m/s a 95 bpm)
+            (ddir / "intervals_streams" / "walk_stopped.json").write_text(
+                json.dumps(
+                    {
+                        "streams": [
+                            {"type": "time", "data": list(range(600))},
+                            {"type": "heartrate", "data": [95] * 600},
+                            {"type": "velocity_smooth", "data": [1.1] * 240 + [0.0] * 360},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            save_journal_entry(
+                ddir,
+                {
+                    "date": "2025-04-03",
+                    "preworkout": "Pre-entreno multi-estimulante (TeaCrine + yohimbina)",
+                    "preworkout_time": "15:00",
+                },
+            )
+            save_journal_entry(ddir, {"date": "2025-04-05", "kcal_intake": 2400})
+
+            ov = build_overview(ddir)
+            el = ov["energy_and_load"]["by_day"]
+
+            # 1) Dia de descanso: presupuesto 24h + TEF -> PAL >= 1.20 (no 1.03)
+            d01 = el["2025-04-01"]
+            self.assertGreaterEqual(d01["pal_est"], 1.20)
+            self.assertGreater(d01["neat_postural_kcal"], 100)
+            self.assertGreater(d01["tef_kcal"], 150)
+            self.assertGreaterEqual(d01["tdee_err_pct"], 10)
+
+            # 2) Perfil opuesto en origen: alerta Opcion A SIN sobrescribir eat_kcal + walk_indoor > 0 + cadence sin duplicar
+            d02 = el["2025-04-02"]
+            self.assertTrue(d02["sex_profile_mismatch"])
+            s_era1 = next(s for s in d02["eat_sessions"] if s["id"] == "wt_era1_f")
+            self.assertTrue(s_era1["sex_profile_mismatch"])
+            self.assertEqual(s_era1["calories"], 131)
+            s_in = next(s for s in d02["eat_sessions"] if s["id"] == "walk_indoor")
+            self.assertGreater(s_in["calories"], 15)
+            walk_act = next(a for a in ov["activities"] if a["id"] == "walk_indoor")
+            self.assertEqual(walk_act["cadence_spm"], 122.0)
+
+            # 3) Guardia preworkout_time (14:30 antes de 15:00 -> NO stim_affected; 15:05 -> SI stim_affected -> met_mid)
+            d03 = el["2025-04-03"]
+            s_pre = next(s for s in d03["eat_sessions"] if s["id"] == "walk_pre_stim")
+            s_post = next(s for s in d03["eat_sessions"] if s["id"] == "wt_post_stim")
+            self.assertFalse(s_pre["stim_affected"])
+            self.assertTrue(s_post["stim_affected"])
+            self.assertEqual(s_post["audit_reason"], "stim_met_mid")
+            self.assertLess(s_post["calories"], 350)
+
+            # 4) 04/04: sin estimulante hoy -> texto no culpa al estimulante por kcal de hoy (Taylor 2016),
+            #    pesas 760 acotado al techo MET y walk_stopped filtrado de 52 a <30 kcal
+            d04 = el["2025-04-04"]
+            self.assertIsNone(d04["eat_stim_warning"])
+            self.assertIn("Taylor 2016", d04["strain_plain_explanation"])
+            s_wt4 = next(s for s in d04["eat_sessions"] if s["id"] == "wt_heavy_cap")
+            self.assertEqual(s_wt4["audit_reason"], "met_ceiling_cap")
+            self.assertEqual(s_wt4["calories"], s_wt4["met_high"])
+            self.assertLess(s_wt4["calories"], 760)
+            s_wk4 = next(s for s in d04["eat_sessions"] if s["id"] == "walk_stopped")
+            self.assertEqual(s_wk4["audit_reason"], "walk_stopped_filtered")
+            self.assertLess(s_wk4["calories"], 30)
+
+            # 5) 05/04: Guardia 1 (sesion suave 90 kcal NO sube hacia met_lo) + TEF = 10% de 2400 = 240 kcal
+            d05 = el["2025-04-05"]
+            s_wt5 = next(s for s in d05["eat_sessions"] if s["id"] == "wt_light_no_floor")
+            self.assertEqual(s_wt5["calories"], 90)
+            self.assertEqual(d05["tef_source"], "intake")
+            self.assertEqual(d05["tef_kcal"], 240)
+
+    def test_walk_sleep_phantom_paused_artifact_and_ride_met(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ddir = Path(tmp)
+            (ddir / "intervals_streams").mkdir(parents=True, exist_ok=True)
+            (ddir / "watch_snapshots").mkdir(parents=True, exist_ok=True)
+            save_athlete_profile(
+                ddir,
+                {"weight_kg": 80.0, "height_cm": 180.0, "birth_date": "2000-01-01", "sex": "male"},
+            )
+            wellness = {
+                "fetched_at": "2025-05-06T12:00:00-05:00",
+                "items": [
+                    {"id": "2025-05-05", "sleepSecs": 23400, "restingHR": 58, "steps": 6000},
+                    {"id": "2025-05-06", "sleepSecs": 28800, "restingHR": 56, "steps": 5000},
+                ],
+            }
+            (ddir / "intervals_wellness.json").write_text(json.dumps(wellness), encoding="utf-8")
+            activities = {
+                "fetched_at": "2025-05-06T12:00:00-05:00",
+                "items": [
+                    {
+                        "id": "walk_sleep_ghost",
+                        "start_date_local": "2025-05-05T00:30:00",
+                        "type": "Walk",
+                        "name": "Caminata dormido",
+                        "moving_time": 21600,
+                        "elapsed_time": 21600,
+                        "icu_recording_time": 21600,
+                        "distance": 800.0,
+                        "average_heartrate": 64,
+                        "calories": 600,
+                        "trimp": 20.0,
+                    },
+                    {
+                        "id": "walk_long_paused",
+                        "start_date_local": "2025-05-05T15:00:00",
+                        "type": "Walk",
+                        "name": "Caminata pausada larga",
+                        "moving_time": 7200,
+                        "elapsed_time": 7200,
+                        "icu_recording_time": 7200,
+                        "distance": 750.0,
+                        "average_heartrate": 92,
+                        "calories": 500,
+                        "trimp": 40.0,
+                    },
+                    {
+                        "id": "ride_session",
+                        "start_date_local": "2025-05-06T11:00:00",
+                        "type": "Ride",
+                        "name": "Ciclismo suave",
+                        "moving_time": 1800,
+                        "elapsed_time": 1800,
+                        "icu_recording_time": 1800,
+                        "distance": 9000.0,
+                        "average_heartrate": 110,
+                        "calories": 180,
+                        "trimp": 14.0,
+                    },
+                ],
+            }
+            (ddir / "intervals_activities.json").write_text(json.dumps(activities), encoding="utf-8")
+            ov = build_overview(ddir)
+            el = ov["energy_and_load"]["by_day"]
+            d5 = el["2025-05-05"]
+            s_ghost = next(s for s in d5["eat_sessions"] if s["id"] == "walk_sleep_ghost")
+            s_paused = next(s for s in d5["eat_sessions"] if s["id"] == "walk_long_paused")
+            self.assertEqual(s_ghost["audit_reason"], "sleep_overlap_phantom")
+            self.assertEqual(s_ghost["calories"], 0)
+            self.assertEqual(s_paused["audit_reason"], "walk_paused_artifact")
+            self.assertLess(s_paused["calories"], 80)
+            self.assertEqual(d5["trimp_day"], 0.0)
+            self.assertGreater(d5["neat_kcal"], 100)  # pasos fantasma no borran el NEAT del dia
+
+            d6 = el["2025-05-06"]
+            s_ride = next(s for s in d6["eat_sessions"] if s["id"] == "ride_session")
+            self.assertEqual(s_ride["met_low"], int(round((4.0 - 1.0) * 80.0 * 0.5)))
+            self.assertEqual(s_ride["met_high"], int(round((8.0 - 1.0) * 80.0 * 0.5)))
+
 
 class DashboardServerSecurityTests(unittest.TestCase):
     def setUp(self) -> None:

@@ -106,9 +106,22 @@
                 <div id="verdict-gauge" class="obs-gauge-wrap"></div>
 
                 <div class="obs-ring-copy">
-                  <span id="verdict-heuristic-note" class="obs-heuristic-caption">Índice heurístico local (pesos no validados clínicamente)</span>
+                  <span id="verdict-heuristic-note" class="obs-heuristic-caption">Índice de entreno · heurística local (límites no validados clínicamente)</span>
                   <h1 id="verdict-status-label" class="obs-ring-title">—</h1>
                   <p id="verdict-short-line" class="obs-ring-sub">—</p>
+                </div>
+
+                <div id="sleep-verdict" class="obs-sleep-verdict" hidden>
+                  <span class="obs-kicker">CÓMO DORMISTE</span>
+                  <strong id="sleep-verdict-label">—</strong>
+                  <p id="sleep-verdict-text">—</p>
+                </div>
+
+                <div id="symptom-verdict" class="obs-sleep-verdict" hidden>
+                  <span class="obs-kicker">CÓMO TE SIENTES</span>
+                  <strong id="symptom-verdict-label">—</strong>
+                  <p id="symptom-verdict-text">—</p>
+                  <button type="button" class="obs-btn obs-btn-subtle" id="btn-open-symptoms">Registrar síntomas</button>
                 </div>
 
                 <details class="obs-disclosure">
@@ -149,10 +162,10 @@
                   </div>
                 </article>
 
-                <!-- Pilar 3: Pulso Vivo + ECG animado + HRV -->
+                <!-- Pilar 3: Pulso (última lectura óptica) + trazo decorativo + HRV -->
                 <article class="obs-card obs-pillar obs-pillar-ecg">
                   <div class="obs-pillar-head">
-                    <span class="obs-kicker obs-kicker-coral">♥ PULSO VIVO · ECG</span>
+                    <span id="pulse-kicker" class="obs-kicker obs-kicker-coral">♥ PULSO · ÚLTIMA LECTURA</span>
                     <span id="p-hrv-badge" class="obs-chip obs-chip-muted">—</span>
                   </div>
                   <div class="obs-ecg-row">
@@ -664,7 +677,7 @@
                 <header class="obs-card-header">
                   <div>
                     <h3>Recuperación autonómica (HRV + rHR + SWC)</h3>
-                    <p class="obs-muted" id="recovery-readout">Curvas suaves, banda SWC provisional y carga diaria</p>
+                    <p class="obs-muted" id="recovery-readout">Curvas suaves, rango de tu media de 7 días de HRV y carga diaria</p>
                   </div>
                   <div class="legend" aria-hidden="true">
                     <span><i class="swatch sw-cyan"></i>HRV</span>
@@ -774,6 +787,12 @@
                     <input type="text" id="j-pre" name="preworkout" maxlength="80" placeholder="Ej.: Ninguno" aria-describedby="j-pre-hint" data-error="j-pre-error" />
                     <div id="j-pre-error" class="error-msg"><span role="img" aria-label="Error">⚠</span> Máximo 80 caracteres.</div>
                   </div>
+
+                  <fieldset id="j-symptoms" class="symptom-field" aria-describedby="j-symptoms-hint" hidden>
+                    <legend>Síntomas de este día</legend>
+                    <span id="j-symptoms-hint" class="hint">Siguen activos cada día hasta que marques «No tengo síntomas»</span>
+                    <div id="j-symptoms-options" class="symptom-options"></div>
+                  </fieldset>
 
                   <div class="form-row-2">
                     <div class="field">

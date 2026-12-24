@@ -633,6 +633,25 @@ body {
 .obs-ring-title { margin: 0; font-size: 1.12rem; font-weight: 700; letter-spacing: -0.02em; }
 .obs-ring-sub { margin: 0; font-size: 0.82rem; color: var(--muted); line-height: 1.45; }
 
+/* Mensaje de sueño, separado del permiso para entrenar */
+.obs-sleep-verdict {
+  display: grid;
+  gap: 0.2rem;
+  inline-size: 100%;
+  padding: 0.7rem 0.9rem;
+  border-radius: 12px;
+  border-inline-start: 3px solid var(--slate);
+  background: var(--surface-2);
+  text-align: start;
+}
+.obs-sleep-verdict[hidden] { display: none; }
+.obs-sleep-verdict strong { font-size: 0.95rem; }
+.obs-sleep-verdict p { margin: 0; font-size: 0.8rem; color: var(--muted); line-height: 1.45; }
+.obs-sleep-verdict .obs-btn { justify-self: start; margin-block-start: 0.3rem; }
+.obs-sleep-verdict[data-level="ok"] { border-inline-start-color: var(--emerald); }
+.obs-sleep-verdict[data-level="warn"] { border-inline-start-color: var(--amber); }
+.obs-sleep-verdict[data-level="alert"] { border-inline-start-color: var(--coral); }
+
 /* Alertas cronobiológicas compactas (Leota 2025 / Gardiner 2023) */
 .obs-timing-alerts {
   display: grid;
@@ -781,7 +800,7 @@ body {
   opacity: 0.85;
 }
 
-/* Pulso vivo + ECG animado */
+/* Pulso (última lectura) + trazo decorativo */
 .obs-pillar-ecg {
   grid-column: span 2;
   background: linear-gradient(95deg, color-mix(in srgb, var(--coral) 9%, var(--surface)) 0%, var(--surface) 60%);
@@ -1366,6 +1385,11 @@ body {
   text-underline-offset: 3px;
 }
 
+.act-note {
+  display: block;
+  font-size: 0.72rem;
+}
+
 .cell-takeaway {
   min-inline-size: 270px;
   max-inline-size: 380px;
@@ -1416,6 +1440,12 @@ body {
 :is(.field input, .field textarea):is(:user-invalid, .user-invalid-fallback) { border-color: var(--coral); }
 :is(.field input, .field textarea):is(:user-invalid, .user-invalid-fallback) + .error-msg { display: block; }
 :is(.field input, .field textarea):is(:user-valid, .user-valid-fallback) { border-color: color-mix(in srgb, var(--emerald) 55%, var(--border)); }
+.symptom-field { border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 0.6rem 0.75rem 0.75rem; margin: 0; min-inline-size: 0; }
+.symptom-field[hidden] { display: none; }
+.symptom-field legend { font-size: 0.8rem; font-weight: 600; padding-inline: 0.25rem; }
+.symptom-options { display: grid; grid-template-columns: repeat(auto-fill, minmax(175px, 1fr)); gap: 0.35rem 0.7rem; }
+.symptom-options label { display: flex; align-items: center; gap: 0.45rem; min-block-size: 1.75rem; font-size: 0.82rem; cursor: pointer; }
+.symptom-options .symptom-none { grid-column: 1 / -1; border-block-start: 1px solid var(--border); padding-block-start: 0.35rem; }
 .form-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; }
 .form-status { font-size: 0.8rem; font-weight: 600; color: var(--emerald); }
 .form-status.is-error { color: var(--coral); }
@@ -2202,6 +2232,7 @@ h3 {
 
 .obs-quick-strip select {
   flex: 1 1 155px;
+  width: 155px; /* sin ancho fijo, un preentreno largo ensancha la página en el teléfono */
   min-width: 135px;
 }
 

@@ -20,7 +20,15 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from common_utils import atomic_write_text, strip_gps  # noqa: E402
-from dashboard.algorithms import _load_stream_map, build_algorithm_audit  # noqa: E402
+from dashboard.algorithms import (  # noqa: E402
+    BASE_WINDOW_DAYS,
+    LN_HRV_MIN_SD,
+    RHR_MIN_SD,
+    _load_stream_map,
+    build_algorithm_audit,
+    hrv_trend,
+    personal_base,
+)
 
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -242,6 +250,86 @@ def load_journal(data_dir: Path) -> dict[str, dict[str, Any]]:
     return clean
 
 
+# Sintomas del diario: clave -> (texto, grupo). El grupo decide el consejo; el panel no diagnostica.
+# urgent: ir a urgencias. heart: no entrenar hasta tener revision medica. ill: descansar. mild: solo algo suave.
+SYMPTOMS: dict[str, tuple[str, str]] = {
+    "chest_pain": ("Dolor en el pecho", "urgent"),
+    "breathless": ("Falta de aire", "urgent"),
+    "faint": ("Mareo o desmayo", "urgent"),
+    "palpitations": ("Latidos fuertes o irregulares", "heart"),
+    "fever": ("Fiebre", "ill"),
+    "body_aches": ("Malestar o dolor del cuerpo", "ill"),
+    "cough": ("Tos", "ill"),
+    "sore_throat": ("Dolor de garganta", "mild"),
+    "congestion": ("Mocos o congestión", "mild"),
+    "headache": ("Dolor de cabeza", "mild"),
+}
+# Mas de una semana con dolor de garganta es motivo de consulta (CDC).
+SORE_THROAT_MAX_DAYS = 7
+
+
+def _entry_symptoms(entry: Any) -> list[str] | None:
+    """None: sin respuesta ese dia. Lista vacia: marco que no tiene sintomas."""
+    raw = entry.get("symptoms") if isinstance(entry, dict) else None
+    if not isinstance(raw, list):
+        return None
+    known = [k for k in SYMPTOMS if k in raw]
+    # Una lista con claves desconocidas no equivale a "sin sintomas".
+    return known if known or not raw else None
+
+
+def _symptom_states(daily_series: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Sintomas activos por dia. Siguen activos hasta que el diario diga que ya no hay ninguno."""
+    states: dict[str, dict[str, Any]] = {}
+    since: dict[str, str] = {}
+    start = ""
+    for d in sorted(daily_series, key=lambda x: str(x.get("date") or "")):
+        day = str(d.get("date") or "")
+        answer = _entry_symptoms(d.get("journal"))
+        if answer is not None:
+            if not since:
+                start = day
+            since = {k: since.get(k, day) for k in answer}
+        if since:
+            states[day] = {
+                "keys": list(since),
+                "labels": [SYMPTOMS[k][0] for k in since],
+                "since": start,
+                "carried": answer is None,
+                "sore_throat_days": (date.fromisoformat(day) - date.fromisoformat(since["sore_throat"])).days + 1
+                if "sore_throat" in since
+                else 0,
+            }
+    return states
+
+
+def _symptom_message(state: dict[str, Any]) -> dict[str, str]:
+    """Consejo de un dia con sintomas: nunca da permiso para entrenar normal."""
+    groups = {SYMPTOMS[k][1] for k in state["keys"]}
+    names = [x[:1].lower() + x[1:] for x in state["labels"]]
+    listed = names[0] if len(names) == 1 else f"{', '.join(names[:-1])} y {names[-1]}"
+    red_flags = "Si aparece dolor en el pecho, falta de aire, mareo o desmayo, ve a urgencias."
+    if "urgent" in groups:
+        level, label = "alert", "No entrenes · ve a urgencias"
+        advice = "Si lo sientes ahora, ve a urgencias. No entrenes ni tomes estimulantes hasta que te revise un médico."
+    elif "heart" in groups:
+        level, label = "alert", "No entrenes · pide revisión médica"
+        advice = f"No entrenes ni tomes preentreno hasta que te revise un médico. {red_flags}"
+    elif "ill" in groups:
+        level, label = "alert", "Estás enfermo · descansa"
+        advice = f"Descansa y no tomes preentreno. {red_flags}"
+    else:
+        level, label = "warn", "Con síntomas · solo algo suave o descansa"
+        advice = f"Como mucho, camina suave. {red_flags}"
+    parts = [f"Registraste: {listed}.", advice]
+    if state["sore_throat_days"] > SORE_THROAT_MAX_DAYS:
+        parts.append(f"Llevas {state['sore_throat_days']} días con dolor de garganta: consulta al médico.")
+    if state["carried"]:
+        y, m, d = state["since"].split("-")
+        parts.append(f"Sigue activo desde el {d}/{m}: cuando ya no tengas ninguno, márcalo en el Diario.")
+    return {"level": level, "label": label, "action": " ".join(parts)}
+
+
 def save_journal_entry(data_dir: Path, payload: dict[str, Any]) -> dict[str, Any]:
     """Valida y guarda una entrada diaria en data/journal.json con permisos 0600."""
     raw_date = str(payload.get("date") or "").strip()
@@ -302,8 +390,19 @@ def save_journal_entry(data_dir: Path, payload: dict[str, Any]) -> dict[str, Any
         raise ValueError("invalid_creatine_taken")
 
     entries = load_journal(data_dir)
+    if "symptoms" in payload:
+        raw_symptoms = payload["symptoms"]
+        if raw_symptoms is not None and (
+            not isinstance(raw_symptoms, list) or any(not isinstance(k, str) or k not in SYMPTOMS for k in raw_symptoms)
+        ):
+            raise ValueError("invalid_symptoms")
+        symptoms = None if raw_symptoms is None else [k for k in SYMPTOMS if k in raw_symptoms]
+    else:
+        # Un formulario que no conoce los sintomas no debe borrarlos.
+        symptoms = _entry_symptoms(entries.get(raw_date))
     if (
-        morning_feel is None
+        symptoms is None
+        and morning_feel is None
         and rpe is None
         and not preworkout
         and not preworkout_time
@@ -330,6 +429,7 @@ def save_journal_entry(data_dir: Path, payload: dict[str, Any]) -> dict[str, Any
                 "water_l": water_l,
                 "last_meal_time": last_meal_time,
                 "creatine_taken": creatine_taken,
+                "symptoms": symptoms,
                 "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
             }
         )
@@ -474,20 +574,27 @@ def _hhmm_to_minutes(hhmm: str | None) -> int | None:
     return int(h_s) * 60 + int(m_s)
 
 
-def _detect_walk_artifact(
+MIN_SESSION_S = 30
+
+
+def _detect_recording_artifact(
     act: dict[str, Any],
     sleep_start_rel: int | None = None,
     sleep_end_rel: int | None = None,
 ) -> str | None:
-    """Detecta grabaciones Walk fantasma (solapadas con sueno o pausadas >1 h con velocidad <0,6 km/h)."""
-    if str(act.get("type") or "") != "Walk":
-        return None
+    """Detecta grabaciones que no son una sesion real.
+
+    Inicios accidentales de pocos segundos (cualquier tipo) y caminatas Walk fantasma: solapadas con sueno
+    o pausadas >1 h con velocidad <0,6 km/h.
+    """
     recording_s = max(
         int(act.get("recording_s") or 0),
         int(act.get("duration_s") or 0),
         int(act.get("moving_s") or 0),
     )
-    if recording_s < 1800:
+    if 0 < recording_s < MIN_SESSION_S:
+        return "accidental_start"
+    if str(act.get("type") or "") != "Walk" or recording_s < 1800:
         return None
     dist_m = float(act.get("distance_m") or 0.0)
     avg_speed_kmh = (dist_m / 1000.0) / (recording_s / 3600.0) if recording_s > 0 else 0.0
@@ -509,6 +616,40 @@ def _detect_walk_artifact(
         return "walk_paused_artifact"
 
     return None
+
+
+RUN_TYPES = ("Run", "VirtualRun")
+# Umbrales decididos localmente (no validados clinicamente) para separar trotar de caminar.
+RUN_CADENCE_SPM = 140.0
+RUN_MIN_TIME_FRACTION = 0.20
+WALK_MAX_AVG_CADENCE_SPM = 110.0
+WALK_MAX_SPEED_MS = 1.8
+
+
+def _is_walk_like_run(act: dict[str, Any], data_dir: Path) -> bool:
+    """Indica si una sesion guardada como trote (Run / VirtualRun) fue en realidad una caminata.
+
+    Manda la cadencia ~1 Hz. La velocidad queda de ultimo recurso: en banda el reloj la estima.
+    """
+    if str(act.get("type") or "") not in RUN_TYPES:
+        return False
+    cadence = [
+        float(c)
+        for c in (_load_stream_map(data_dir, str(act.get("id") or "")).get("cadence") or [])
+        if isinstance(c, (int, float)) and not isinstance(c, bool) and c >= 0
+    ]
+    moving = sorted(c for c in cadence if c > 0)
+    if len(moving) >= 60:
+        # Intervals guarda zancadas/min de una pierna; x2 para pasos/min.
+        factor = 2.0 if moving[len(moving) // 2] < 120.0 else 1.0
+        running = sum(1 for c in cadence if c * factor >= RUN_CADENCE_SPM)
+        return running / len(cadence) < RUN_MIN_TIME_FRACTION
+    avg_cadence = _safe_num(act.get("cadence_spm"))
+    if avg_cadence:
+        return avg_cadence < WALK_MAX_AVG_CADENCE_SPM
+    dist_m = float(act.get("distance_m") or 0.0)
+    dur_s = int(act.get("duration_s") or 0)
+    return dist_m > 0 and dur_s > 0 and dist_m / dur_s < WALK_MAX_SPEED_MS
 
 
 def _keytel_gross_kcal_per_min(hr: float, weight_kg: float, age_years: int, sex: str) -> float:
@@ -780,12 +921,10 @@ def _build_energy_and_load(
             parsed_dates.append(date.fromisoformat(dk))
         except ValueError:
             continue
-        sl_s_rel = d.get("sleep_start_rel_min")
-        sl_e_rel = d.get("sleep_end_rel_min")
         t_sum = 0.0
         for a in acts_by_day.get(dk, []):
             aid_s = str(a.get("id") or "")
-            art = _detect_walk_artifact(a, sl_s_rel, sl_e_rel)
+            art = a.get("artifact")
             if art:
                 walk_artifacts_by_id[aid_s] = art
                 # Excluir artefactos de grabacion abierta del TRIMP/EWMA diario
@@ -1319,10 +1458,115 @@ def _extract_sleep_from_watch(sleep_obj: Any, day_str: str) -> dict[str, Any] | 
     }
 
 
+HR_ANCHOR_MIN_MINUTES = 8  # minutos de entreno necesarios para comparar dos curvas de pulso
+HR_ANCHOR_MIN_SD = 4.0  # sin subidas y bajadas de pulso, cualquier corrimiento encaja
+HR_ANCHOR_MAX_ERROR = 4.0  # lpm de diferencia media tolerada en el mejor encaje
+HR_ANCHOR_MIN_MARGIN = 1.5  # lpm que debe empeorar cualquier otro corrimiento a mas de 3 min
+NIGHT_HR_MAX_SPREAD = 1.0  # lpm que puede cambiar la media nocturna segun la hora supuesta
+
+
+def _workout_hr_by_minute(data_dir: Path, activities: list[dict[str, Any]], day_str: str) -> list[dict[int, float]]:
+    """Pulso medio por minuto del dia en cada entreno con stream: es la referencia con hora exacta."""
+    out: list[dict[int, float]] = []
+    midnight = datetime.fromisoformat(day_str)
+    for act in activities:
+        if not act.get("has_stream"):
+            continue
+        try:
+            start = datetime.fromisoformat(str(act.get("start_local") or "")).replace(tzinfo=None)
+        except ValueError:
+            continue
+        stream = _load_stream_map(data_dir, str(act.get("id") or ""))
+        by_min: dict[int, list[float]] = {}
+        first_s = (start - midnight).total_seconds()
+        for sec, hr in zip(stream.get("time") or [], stream.get("heartrate") or []):
+            if isinstance(sec, (int, float)) and isinstance(hr, (int, float)) and hr > 0:
+                minute = int((first_s + sec) // 60)
+                if 0 <= minute < 1440:
+                    by_min.setdefault(minute, []).append(float(hr))
+        means = {m: sum(v) / len(v) for m, v in by_min.items() if len(v) > 20}
+        if len(means) >= HR_ANCHOR_MIN_MINUTES and _stdev(list(means.values())) >= HR_ANCHOR_MIN_SD:
+            out.append(means)
+    return out
+
+
+def _stdev(vals: list[float]) -> float:
+    mean = sum(vals) / len(vals)
+    return math.sqrt(sum((v - mean) ** 2 for v in vals) / (len(vals) - 1)) if len(vals) > 1 else 0.0
+
+
+def _hr_time_anchors(
+    arr: list[int], missing: int, workouts: list[dict[int, float]], peak: tuple[int, int] | None
+) -> list[tuple[int, int]]:
+    """Pares (posicion, minutos omitidos hasta ahi): entrenos encajados en la serie y pico del dia con hora."""
+    found: list[tuple[int, int, int]] = []
+    for means in workouts:
+        errors: dict[int, float] = {}
+        for shift in range(0, missing + 1):
+            diffs = [abs(arr[m - shift] - hr) for m, hr in means.items() if 0 <= m - shift < len(arr)]
+            if len(diffs) >= max(HR_ANCHOR_MIN_MINUTES, 0.8 * len(means)):
+                errors[shift] = sum(diffs) / len(diffs)
+        if not errors:
+            continue
+        best = min(errors, key=errors.__getitem__)
+        rivals = [e for s, e in errors.items() if abs(s - best) > 3]
+        if errors[best] > HR_ANCHOR_MAX_ERROR or (rivals and min(rivals) - errors[best] < HR_ANCHOR_MIN_MARGIN):
+            continue
+        found.append((min(means) - best, max(means) - best, best))
+    if peak is not None:
+        # El reloj guarda la hora exacta de su pulso maximo; solo sirve si ese valor sale en un unico momento.
+        hits = [pos for pos, hr in enumerate(arr) if hr == peak[0]]
+        if hits and hits[-1] - hits[0] <= 2 and 0 <= peak[1] - hits[0] <= missing:
+            found.append((hits[0], hits[-1], peak[1] - hits[0]))
+    anchors: list[tuple[int, int]] = [(0, 0)]
+    for first, last, shift in sorted(found):
+        # Los minutos omitidos solo pueden acumularse: un encaje que los reduzca es falso.
+        if first > anchors[-1][0] and shift >= anchors[-1][1]:
+            anchors.extend([(first, shift), (last, shift)])
+    anchors.append((max(len(arr), anchors[-1][0] + 1), missing))
+    return anchors
+
+
+def _hr_clock(
+    arr: list[int], missing: int | None, workouts: list[dict[int, float]], peak: tuple[int, int] | None = None
+) -> tuple[list[int], list[int]]:
+    """Minuto del dia de cada lectura y su error maximo posible.
+
+    heart_rate.today omite minutos sin dejar hueco. Entre dos puntos conocidos los omitidos se
+    reparten por igual, porque no se sabe donde faltan; el error es la distancia al peor caso.
+    """
+    miss = max(0, missing or 0)
+    anchors = _hr_time_anchors(arr, miss, workouts, peak) if miss > 2 else [(0, 0), (max(1, len(arr)), miss)]
+    clock: list[int] = []
+    error: list[int] = []
+    seg = 0
+    for pos in range(len(arr)):
+        while seg < len(anchors) - 2 and pos >= anchors[seg + 1][0]:
+            seg += 1
+        (p0, s0), (p1, s1) = anchors[seg], anchors[seg + 1]
+        shift = s0 + (s1 - s0) * (pos - p0) / (p1 - p0)
+        clock.append(int(round(pos + shift)))
+        error.append(math.ceil(max(shift - s0, s1 - shift)))
+    return clock, error
+
+
+def _asleep_minutes(sleep_parsed: dict[str, Any]) -> set[int]:
+    """Minutos del dia en que el reloj te dio por dormido (sin los despertares)."""
+    lo, hi = max(0, int(sleep_parsed["start_rel_min"])), int(sleep_parsed["end_rel_min"])
+    awake = {
+        m
+        for st in sleep_parsed.get("raw_stages") or []
+        if st["stage"] == "wake"
+        for m in range(st["start_rel"], st["stop_rel"] + 1)
+    }
+    return {m for m in range(lo, hi) if m not in awake}
+
+
 def _audit_hr_today(
     hr_obj: Any,
     snap_dt: datetime | None,
     sleep_parsed: dict[str, Any] | None,
+    workouts: list[dict[int, float]] | None = None,
 ) -> dict[str, Any]:
     if not isinstance(hr_obj, dict):
         return {"len": 0, "expected_min": None, "missing_min": None, "aligned": False}
@@ -1342,7 +1586,7 @@ def _audit_hr_today(
         mx = ds["maximum"]
         api_max_val = _safe_int(mx.get("hr_value"))
         mx_dt = _safe_fromtimestamp(mx.get("time"))
-        if mx_dt is not None:
+        if mx_dt is not None and (snap_dt is None or mx_dt.date() == snap_dt.date()):
             api_max_min = mx_dt.hour * 60 + mx_dt.minute
             if api_max_val is not None:
                 hits = [idx for idx, v in enumerate(clean_arr) if v == api_max_val]
@@ -1352,17 +1596,30 @@ def _audit_hr_today(
 
     aligned = missing is not None and abs(missing) <= 2 and (api_max_shift is None or abs(api_max_shift) <= 2)
 
+    peak = (api_max_val, api_max_min) if api_max_val is not None and api_max_min is not None else None
+    clock, clock_err = _hr_clock(clean_arr, missing, workouts or [], peak)
+    # Si hay mas lecturas que minutos transcurridos, la serie no es de este envio y su hora no se conoce.
+    clock_known = missing is not None and missing >= -2
+
     sleep_hr: dict[str, Any] | None = None
     night_hr_points: list[list[float]] = []
     if sleep_parsed and sleep_parsed.get("start_rel_min") is not None and sleep_parsed.get("end_rel_min") is not None:
-        s_rel = int(sleep_parsed["start_rel_min"])
-        e_rel = int(sleep_parsed["end_rel_min"])
-        lo = max(0, s_rel)
-        hi = min(len(clean_arr), e_rel)
-        if hi > lo + 10:
-            seg = clean_arr[lo:hi]
+        asleep = _asleep_minutes(sleep_parsed)
+        lo, hi = max(0, int(sleep_parsed["start_rel_min"])), int(sleep_parsed["end_rel_min"])
+        night = [pos for pos, m in enumerate(clock) if lo <= m < hi]
+        seg = [clean_arr[pos] for pos in night if clock[pos] in asleep]
+        if len(seg) > 10:
             s_sorted = sorted(seg)
             half = len(seg) // 2
+            err = max(clock_err[pos] for pos in night)
+            # Cuanto cambiaria la media si la hora real estuviera en cualquiera de los extremos posibles.
+            means = []
+            for off in {round(err * k / 6) for k in range(-6, 7)}:
+                alt = [clean_arr[pos] for pos, m in enumerate(clock) if m + off in asleep]
+                if alt:
+                    means.append(sum(alt) / len(alt))
+            spread = round(max(means) - min(means), 1)
+            coverage = len(seg) / max(1, len(asleep))
             sleep_hr = {
                 "samples": len(seg),
                 "mean": round(sum(seg) / len(seg), 1),
@@ -1370,37 +1627,33 @@ def _audit_hr_today(
                 "max": s_sorted[-1],
                 "p10": s_sorted[len(s_sorted) // 10],
                 "p90": s_sorted[(9 * len(s_sorted)) // 10],
-                "first_half_mean": round(sum(seg[:half]) / half, 1) if half else None,
-                "second_half_mean": round(sum(seg[half:]) / (len(seg) - half), 1) if half else None,
-                "reliable_alignment": aligned and s_rel >= 0,
+                "first_half_mean": round(sum(seg[:half]) / half, 1),
+                "second_half_mean": round(sum(seg[half:]) / (len(seg) - half), 1),
+                "time_error_min": err,
+                "mean_spread": spread,
+                "reliable_alignment": clock_known and spread <= NIGHT_HR_MAX_SPREAD and 0.8 <= coverage <= 1.2,
             }
             # Curva nocturna compacta cada 2 min para grafica multimodal unificada
-            n_step = 2
-            for offset in range(0, len(seg), n_step):
-                chunk = seg[offset : offset + n_step]
-                if chunk:
-                    night_hr_points.append([lo + offset, round(sum(chunk) / len(chunk), 1)])
+            pairs: dict[int, list[int]] = {}
+            for pos in night:
+                pairs.setdefault(clock[pos] // 2 * 2, []).append(clean_arr[pos])
+            night_hr_points = [[m, round(sum(v) / len(v), 1)] for m, v in sorted(pairs.items())]
 
     # Serie muestreada cada 5 min para grafica compacta (y min/max por bloque)
-    binned: list[dict[str, Any]] = []
-    step = 5
-    for idx in range(0, len(clean_arr), step):
-        chunk = clean_arr[idx : idx + step]
-        if chunk:
-            binned.append(
-                {
-                    "min_idx": idx,
-                    "mean": round(sum(chunk) / len(chunk), 1),
-                    "min": min(chunk),
-                    "max": max(chunk),
-                }
-            )
+    blocks: dict[int, list[int]] = {}
+    for pos, m in enumerate(clock):
+        blocks.setdefault(m // 5 * 5, []).append(clean_arr[pos])
+    binned = [
+        {"min_idx": m, "mean": round(sum(v) / len(v), 1), "min": min(v), "max": max(v)}
+        for m, v in sorted(blocks.items())
+    ]
 
     return {
         "len": len(clean_arr),
         "expected_min": expected,
         "missing_min": missing,
         "aligned": aligned,
+        "time_error_min": max(clock_err) if clock_err and clock_known else None,
         "api_max_val": api_max_val,
         "api_max_min": api_max_min,
         "api_max_shift": api_max_shift,
@@ -1566,7 +1819,14 @@ def build_overview(data_dir: Path) -> dict[str, Any]:
             "load": round(load, 1),
             "trimp": round(_safe_num(act.get("trimp")) or 0.0, 1) if _safe_num(act.get("trimp")) else None,
             "has_stream": aid in avail_streams,
+            # Grabacion falsa (se completa abajo, cuando se conoce la ventana de sueno del dia).
+            "artifact": None,
         }
+        # "type" conserva lo que dijo el reloj; "cross_type" es lo que de verdad se hizo.
+        item["walk_like"] = _is_walk_like_run(item, data_dir)
+        item["cross_type"] = (
+            item["type"] if not item["walk_like"] else ("VirtualWalk" if item["type"] == "VirtualRun" else "Walk")
+        )
         activities_clean.append(item)
         if day_key:
             activities_by_day.setdefault(day_key, []).append(item)
@@ -1601,7 +1861,16 @@ def build_overview(data_dir: Path) -> dict[str, Any]:
         snap_file = snap_tuple[2] if snap_tuple else None
 
         sleep_watch = _extract_sleep_from_watch(snap_pl.get("sleep"), d_str) if snap_pl else None
-        hr_audit = _audit_hr_today(snap_pl.get("heart_rate"), snap_dt, sleep_watch) if snap_pl else None
+        hr_audit = (
+            _audit_hr_today(
+                snap_pl.get("heart_rate"),
+                snap_dt,
+                sleep_watch,
+                _workout_hr_by_minute(data_dir, activities_by_day.get(d_str, []), d_str),
+            )
+            if snap_pl
+            else None
+        )
 
         # Sueno neto: priorizar Intervals, respaldo reloj
         iv_sleep_secs = _safe_int(wrow.get("sleepSecs"))
@@ -1700,7 +1969,13 @@ def build_overview(data_dir: Path) -> dict[str, Any]:
                     )
 
         day_acts = activities_by_day.get(d_str, [])
-        load_sum = round(sum(a["load"] for a in day_acts), 1)
+        for a in day_acts:
+            a["artifact"] = _detect_recording_artifact(
+                a,
+                sleep_watch["start_rel_min"] if sleep_watch else None,
+                sleep_watch["end_rel_min"] if sleep_watch else None,
+            )
+        load_sum = round(sum(a["load"] for a in day_acts if not a["artifact"]), 1)
         st_info = stress_by_day.get(d_str, {})
 
         entry = {
@@ -1732,6 +2007,7 @@ def build_overview(data_dir: Path) -> dict[str, Any]:
             "sleep_hr": hr_audit.get("sleep_hr") if hr_audit else None,
             "hr_aligned": hr_audit.get("aligned") if hr_audit else None,
             "hr_missing_min": hr_audit.get("missing_min") if hr_audit else None,
+            "hr_time_error_min": hr_audit.get("time_error_min") if hr_audit else None,
             "activities_count": len(day_acts),
             "training_load": load_sum,
             "ctl": round(_safe_num(wrow.get("ctl")) or 0.0, 2) if wrow else None,
@@ -1799,12 +2075,12 @@ def build_overview(data_dir: Path) -> dict[str, Any]:
     latest_watch_day = sorted(watch_days_detail.keys())[-1] if watch_days_detail else None
     if latest_watch_day:
         lh = watch_days_detail[latest_watch_day].get("hr_audit") or {}
-        if lh and not lh.get("aligned") and lh.get("missing_min"):
+        if lh and not lh.get("aligned") and (lh.get("missing_min") or 0) > 0:
             alerts.append(
                 {
                     "level": "info",
                     "code": "hr_today_shifted",
-                    "text": f"El ultimo snapshot ({latest_watch_day}) tiene {lh['missing_min']} min omitidos en heart_rate.today (el reloj salta minutos sin lectura).",
+                    "text": f"El reloj omitió {lh['missing_min']} min de pulso el {latest_watch_day}. La hora de la curva se corrigió con un error de hasta {lh['time_error_min']} min.",
                 }
             )
 
@@ -1856,17 +2132,25 @@ def build_overview(data_dir: Path) -> dict[str, Any]:
     }
 
     sleep_diagnostics = _build_sleep_diagnostics(daily_series, watch_days_detail)
-    local_synthesis = _build_local_synthesis(daily_series, device_summary, sync_summary, activities_clean)
+    # Las grabaciones falsas siguen visibles en la lista, pero no cuentan en ningun calculo.
+    activities_valid = [a for a in activities_clean if not a["artifact"]]
     agent_audit = load_agent_audit(data_dir)
+    # Los dias con sintomas no describen tu normalidad: no entran en ningun rango personal.
+    sick_days = set(_symptom_states(daily_series))
     algorithm_audit = build_algorithm_audit(
         data_dir,
         daily_series,
-        activities_clean,
+        activities_valid,
         device_summary,
         latest_pl,
         spo2_series,
+        sick_days,
     )
-    cross_analysis = _build_cross_analysis(daily_series, activities_clean, algorithm_audit)
+    cross_analysis = _build_cross_analysis(daily_series, activities_valid, algorithm_audit, sick_days)
+    for wt in cross_analysis["by_workout_type"]:
+        wt["excluded_sessions"] = sum(
+            1 for a in activities_clean if a["artifact"] and a["cross_type"] == wt["type"]
+        )
     # Inyectar alertas cronobiologicas (Leota <4 h y Gardiner cafeina) en sleep_regularity
     sl_algo = next(
         (a for a in (algorithm_audit.get("algorithms") or []) if a.get("id") == "sleep_regularity"),
@@ -1896,6 +2180,9 @@ def build_overview(data_dir: Path) -> dict[str, Any]:
         sleep_diagnostics,
         cross_analysis,
         algorithm_audit,
+    )
+    local_synthesis = _build_local_synthesis(
+        daily_series, device_summary, sync_summary, activities_valid, executive_verdict
     )
     athlete_profile = load_athlete_profile(data_dir)
     energy_and_load = _build_energy_and_load(
@@ -1927,6 +2214,7 @@ def build_overview(data_dir: Path) -> dict[str, Any]:
         "spo2_series": spo2_series[-300:],
         "activities": activities_clean,
         "journal": journal_entries,
+        "symptom_options": [{"key": k, "label": label} for k, (label, _) in SYMPTOMS.items()],
     }
 
 
@@ -2092,15 +2380,17 @@ def _build_local_synthesis(
     device: dict[str, Any],
     sync_status: dict[str, Any],
     activities: list[dict[str, Any]],
+    verdict: dict[str, Any],
 ) -> dict[str, Any]:
-    """Contraste determinista local que cruza todas las senales registradas."""
+    """Contraste determinista local que cruza todas las senales registradas.
+
+    El titular y el nivel salen del veredicto de Hoy, para no dar dos consejos distintos el mismo dia.
+    """
     cards: list[dict[str, str]] = []
     valid_sleep = [d for d in daily_series if d.get("sleep_net_min")]
     valid_rhr = [d for d in daily_series if d.get("rhr")]
     valid_hrv = [d for d in daily_series if d.get("hrv_rmssd")]
     valid_spo2 = [d for d in daily_series if d.get("spo2_sleep")]
-
-    status_level = "good"
 
     # 1. Racha y regularidad del sueno
     if valid_sleep:
@@ -2118,7 +2408,6 @@ def _build_local_synthesis(
                 txt += ", consolidando recuperación."
         elif s_h < 6.0:
             lvl = "warn"
-            status_level = "caution"
             txt = f"Última noche corta ({s_h:.1f} h en {latest_s['date']}); vigila deuda acumulada."
         else:
             lvl = "info"
@@ -2136,11 +2425,9 @@ def _build_local_synthesis(
         rec_h = device.get("recovery_hours") or 0
 
         if rhr_delta >= 3 and (prev_load >= 35 or rec_h >= 40):
-            status_level = "caution"
             lvl = "warn"
-            txt = f"rHR subió +{rhr_delta} bpm ({prev_r['rhr']} → {latest_r['rhr']} bpm) tras carga {prev_load} ayer (reloj estima {rec_h} h de rec.*). Señal de fatiga aguda: prioriza día suave."
+            txt = f"rHR subió +{rhr_delta} bpm ({prev_r['rhr']} → {latest_r['rhr']} bpm) tras carga {prev_load} ayer (reloj estima {rec_h} h de rec.*). Compara contra la noche previa; el consejo de Hoy usa tu base de varios días."
         elif rhr_delta >= 4:
-            status_level = "caution"
             lvl = "warn"
             txt = f"rHR subió +{rhr_delta} bpm ({prev_r['rhr']} → {latest_r['rhr']} bpm) sin carga extrema registrada; revisa sueño, hidratación o estimulantes."
         else:
@@ -2158,7 +2445,6 @@ def _build_local_synthesis(
         last_sp = valid_spo2[-1]["spo2_sleep"]
         prev_lt90 = sum((d["spo2_sleep"]["lt90"] or 0) for d in valid_spo2[:-1])
         if last_sp["lt90"] > 0:
-            status_level = "caution"
             lvl = "warn"
             txt = f"Última noche ({valid_spo2[-1]['date']}) registró {last_sp['lt90']} lectura(s) <90 % (mín {last_sp['min']} %). Vigilar ajuste del reloj y síntomas."
         elif last_sp["lt94"] == 0:
@@ -2183,14 +2469,9 @@ def _build_local_synthesis(
             }
         )
 
-    headline = (
-        "Carga reciente activa: conviene día suave y confirmar HRV de hoy."
-        if status_level == "caution"
-        else "Señales estables dentro de tu tendencia actual."
-    )
     return {
-        "status_level": status_level,
-        "headline": headline,
+        "status_level": verdict["status_level"],
+        "headline": f"Entreno: {verdict['status_label']}. Sueño: {verdict['sleep']['label']}.",
         "nights_total": len(valid_sleep),
         "nights_with_stages": sum(1 for d in daily_series if d.get("deep_min") is not None),
         "cards": cards,
@@ -2205,6 +2486,7 @@ def _avg_opt(vals: list[float | int | None]) -> float | None:
 WORKOUT_TYPE_LABELS: dict[str, str] = {
     "Run": "Trote / Carrera exterior",
     "VirtualRun": "Trote en banda / indoor",
+    "VirtualWalk": "Caminata en banda",
     "WeightTraining": "Fuerza / Pesas",
     "Swim": "Natación",
     "Workout": "Entrenamiento general",
@@ -2217,6 +2499,7 @@ def _build_cross_analysis(
     daily_series: list[dict[str, Any]],
     activities: list[dict[str, Any]],
     algorithm_audit: dict[str, Any],
+    sick_days: set[str],
 ) -> dict[str, Any]:
     """Cruza tipo de ejercicio (con foco en trote) <-> FC <-> carga Banister <-> noche siguiente (sueno, rHR, SpO2, HRV)."""
     load_algo = next(
@@ -2232,26 +2515,17 @@ def _build_cross_analysis(
         if a.get("date"):
             acts_by_day.setdefault(a["date"], []).append(a)
 
-    # Precalcular delta de rHR frente a basal movil causal (mediana de 7-14 dias previos < fecha; Buchheit 2014)
+    # Diferencia del pulso en reposo con tu base personal (la misma que usa el indice de entreno).
     rhr_delta_by_day: dict[str, int | None] = {}
     rhr_baseline_by_day: dict[str, float | None] = {}
-    prior_rhrs: list[int] = []
     for d in daily_series:
         rv = d.get("rhr")
+        rhr_baseline_by_day[d["date"]] = rhr_delta_by_day[d["date"]] = None
         if isinstance(rv, int) and rv > 0:
-            if prior_rhrs:
-                win = sorted(prior_rhrs[-14:])
-                mid = len(win) // 2
-                base = float(win[mid]) if len(win) % 2 == 1 else (win[mid - 1] + win[mid]) / 2.0
-                rhr_baseline_by_day[d["date"]] = round(base, 1)
-                rhr_delta_by_day[d["date"]] = int(round(rv - base))
-            else:
-                rhr_baseline_by_day[d["date"]] = float(rv)
-                rhr_delta_by_day[d["date"]] = 0
-            prior_rhrs.append(rv)
-        else:
-            rhr_baseline_by_day[d["date"]] = None
-            rhr_delta_by_day[d["date"]] = None
+            own = personal_base(daily_series, d["date"], "rhr", sick_days, min_sd=RHR_MIN_SD)
+            med = own[0] if own else float(rv)
+            rhr_baseline_by_day[d["date"]] = round(med, 1)
+            rhr_delta_by_day[d["date"]] = int(round(rv - med))
 
     # 1) Matriz dia a dia: Ayer (T-1) -> Noche y Hoy (D)
     t_minus_1_matrix: list[dict[str, Any]] = []
@@ -2274,7 +2548,8 @@ def _build_cross_analysis(
                 {
                     "id": pa["id"],
                     "type": pa["type"],
-                    "label_es": WORKOUT_TYPE_LABELS.get(pa["type"], pa["type"]),
+                    "cross_type": pa["cross_type"],
+                    "label_es": WORKOUT_TYPE_LABELS.get(pa["cross_type"], pa["cross_type"]),
                     "name": pa["name"],
                     "duration_s": pa["duration_s"],
                     "distance_m": pa["distance_m"],
@@ -2290,7 +2565,7 @@ def _build_cross_analysis(
             reverse=True,
         )
 
-        was_running = any(pa["type"] in ("Run", "VirtualRun") for pa in prev_acts)
+        was_running = any(pa["cross_type"] in RUN_TYPES for pa in prev_acts)
         prev_category = "run" if was_running else ("other" if prev_acts else "rest")
         prev_cat_label = (
             "Post-Trote"
@@ -2371,7 +2646,7 @@ def _build_cross_analysis(
                 "rhr_baseline": rhr_baseline_by_day.get(d_str),
                 "rhr_delta": rhr_delta,
                 "sleep_hr_mean": sl_hr.get("mean") if sl_hr else None,
-                "sleep_hr_aligned": bool(d.get("hr_aligned")),
+                "sleep_hr_aligned": bool(sl_hr and sl_hr["reliable_alignment"]),
                 "hrv_rmssd": d.get("hrv_rmssd"),
                 "spo2_min": sp.get("min") if sp else None,
                 "spo2_median": sp.get("median") if sp else None,
@@ -2388,7 +2663,7 @@ def _build_cross_analysis(
     # 2) Comparativa agregada: Post-Trote vs Post-Otro ejercicio vs Post-Descanso
     groups_comparison: list[dict[str, Any]] = []
     for g_key, g_label in (
-        ("run", "Post-Trote (Run / VirtualRun)"),
+        ("run", "Post-Trote (calle o banda)"),
         ("other", "Post-Pesas / Otros"),
         ("rest", "Post-Descanso (sin sesión T-1)"),
     ):
@@ -2418,16 +2693,16 @@ def _build_cross_analysis(
     # 3) Agregado por tipo de ejercicio <-> FC <-> Banister <-> noche siguiente
     types_seen: list[str] = []
     for preferred in ("Run", "VirtualRun", "WeightTraining", "Swim", "Workout"):
-        if any(a.get("type") == preferred for a in activities):
+        if any(a["cross_type"] == preferred for a in activities):
             types_seen.append(preferred)
     for a in activities:
-        t = str(a.get("type") or "Workout")
+        t = a["cross_type"]
         if t not in types_seen:
             types_seen.append(t)
 
     by_workout_type: list[dict[str, Any]] = []
     for wtype in types_seen:
-        grp = [a for a in activities if str(a.get("type") or "Workout") == wtype]
+        grp = [a for a in activities if a["cross_type"] == wtype]
         cmps = [cmp_by_id.get(str(a["id"]), {}) for a in grp]
         tot_real_m = round(sum(float(c.get("banister_real_m") or 0.0) for c in cmps), 1)
         tot_real_f = round(sum(float(c.get("banister_real_f") or 0.0) for c in cmps), 1)
@@ -2451,7 +2726,7 @@ def _build_cross_analysis(
             ad = a.get("date")
             if not ad:
                 continue
-            same_day_types = {str(x.get("type") or "Workout") for x in acts_by_day.get(ad, [])}
+            same_day_types = {x["cross_type"] for x in acts_by_day.get(ad, [])}
             if len(same_day_types) > 1 and ad not in mixed_days:
                 mixed_days.append(ad)
             try:
@@ -2501,7 +2776,7 @@ def _build_cross_analysis(
             "spo2_lt90_clustered_total": next_spo2_clustered,
         }
 
-        is_running = wtype in ("Run", "VirtualRun")
+        is_running = wtype in RUN_TYPES
         is_strength = wtype == "WeightTraining"
         is_swim = wtype == "Swim"
         hr_avg_m = _avg_opt([a.get("hr_avg") for a in grp])
@@ -2798,7 +3073,7 @@ def _build_cross_analysis(
             )
         if has_teacrine:
             carry_parts.append(
-                "He et al. (2017, J. Caffeine Res.): la cafeína eleva Cmax y AUC de TeaCrine (t½ 16,5–26,1 h) sin cambiar t½; posibles restos activos hoy → evita estimulantes."
+                "He et al. (2017, J. Caffeine Res.): la cafeína eleva Cmax y AUC de TeaCrine (t½ 16,5–26,1 h) sin cambiar t½; posibles restos activos al día siguiente → evita estimulantes."
             )
         if has_yohimbine:
             carry_parts.append(
@@ -2832,8 +3107,8 @@ def _build_cross_analysis(
             }
         )
 
-    # 6) Foco especial en el último trote sustancial (Run / VirtualRun >=10 min o >=1 km; fallback al más reciente)
-    run_acts = [a for a in activities if a.get("type") in ("Run", "VirtualRun")]
+    # 6) Foco especial en el último trote sustancial (trote real >=10 min o >=1 km; fallback al más reciente)
+    run_acts = [a for a in activities if a["cross_type"] in RUN_TYPES]
     latest_run = next(
         (
             a
@@ -2921,6 +3196,190 @@ def _build_cross_analysis(
     }
 
 
+# Criterios decididos localmente, no validados clinicamente.
+# Historial: 7 dias con dato propio dentro de los ultimos 14 (uno viejo no sirve para compararse).
+MIN_HISTORY_DAYS = 7
+HISTORY_WINDOW_DAYS = 14
+SLEEP_WINDOW_DAYS = 7
+MIN_WEEK_NIGHTS = 5
+SHORT_NIGHT_MIN = 360
+VERY_SHORT_NIGHT_MIN = 240
+MAX_SHORT_NIGHTS = 3
+# Topes del indice: 73 impide el verde (>=74) y 54 obliga a descansar (<55).
+MAX_EASY = 73
+MAX_REST = 54
+# Desviacion combinada (en veces tu variacion normal) desde la que el consejo cambia. Criterio propio, sin validar.
+STRAIN_EASY = 1.5
+STRAIN_REST = 2.5
+# Una senal sola muy desviada pide un dia suave; "descansa" exige que la otra apunte al mismo lado.
+SINGLE_SIGNAL_EASY = 2.0
+SECOND_SIGNAL_DEV = 0.5
+
+
+def _days_before(day_str: str, days: int) -> str:
+    return (date.fromisoformat(day_str) - timedelta(days=days)).isoformat()
+
+
+def _fmt_hours(minutes: int) -> str:
+    return f"{minutes // 60}h {minutes % 60:02d}m"
+
+
+def _weekly_sleep_sd(daily_series: list[dict[str, Any]], day_str: str | None) -> float | None:
+    """Variacion (SD, min) de las horas dormidas en los 7 dias que terminan en day_str; None si hay <5 noches."""
+    if not day_str:
+        return None
+    first = _days_before(day_str, SLEEP_WINDOW_DAYS - 1)
+    nights = [
+        float(d["sleep_net_min"])
+        for d in daily_series
+        if first <= str(d.get("date") or "") <= day_str
+        and isinstance(d.get("sleep_net_min"), (int, float))
+        and d["sleep_net_min"] > 0
+    ]
+    if len(nights) < MIN_WEEK_NIGHTS:
+        return None
+    mean = sum(nights) / len(nights)
+    return math.sqrt(sum((x - mean) ** 2 for x in nights) / (len(nights) - 1))
+
+
+def _sleep_message(
+    sleep_min: int | None, week_sd: float | None, spo2_pairs: int = 0, spo2_median: float | None = None
+) -> dict[str, Any]:
+    """Resume como durmio, aparte del permiso para entrenar."""
+    if sleep_min is None:
+        return {"level": "info", "label": "Sin dato de sueño", "text": "No llegó el sueño de esta noche.", "week_sd_min": None}
+    if sleep_min < 360:
+        level, label = "alert", "Dormiste poco"
+    elif sleep_min < 420:
+        level, label = "warn", "Dormiste algo menos de 7 h"
+    elif sleep_min <= 540:
+        level, label = "ok", "Dormiste suficiente"
+    else:
+        level, label = "info", "Dormiste más de 9 h"
+    parts = [f"{_fmt_hours(sleep_min)} de sueño."]
+    if sleep_min < 360:
+        parts.append("Adelanta la hora de dormir esta noche.")
+    irregular = week_sd is not None and week_sd > 90
+    low_oxygen = spo2_pairs > 0 or (spo2_median is not None and spo2_median < 94.0)
+    if irregular and week_sd is not None:
+        parts.append(f"En los últimos 7 días tus horas variaron ±{round(week_sd)} min; busca un horario parecido.")
+    if low_oxygen:
+        parts.append(
+            "Hubo lecturas bajas de oxígeno: revisa el ajuste de la correa y, si se repite varias noches, consúltalo."
+        )
+    if (irregular or low_oxygen) and level in ("ok", "info"):
+        level = "warn"
+    return {
+        "level": level,
+        "label": label,
+        "text": " ".join(parts),
+        "week_sd_min": round(week_sd) if week_sd is not None else None,
+    }
+
+
+def _body_signals(daily_series: list[dict[str, Any]], day_str: str, sick_days: set[str]) -> dict[str, Any]:
+    """Cuanto se apartan ese dia el pulso en reposo y la HRV de tu propia variacion.
+
+    Cada desviacion se mide en veces tu variacion normal y es positiva cuando apunta a fatiga (pulso
+    alto, HRV baja). La carga y los estimulantes no se suman: lo que le hacen al cuerpo ya sale aqui.
+    """
+    day = next((d for d in daily_series if d["date"] == day_str), {})
+    recent_start = _days_before(day_str, HISTORY_WINDOW_DAYS)
+    out: dict[str, Any] = {"recent_days": 0, "strain": None, "hrv_trend_low": False}
+    devs: list[float] = []
+    for name, key, sign, min_sd, transform in (
+        ("rhr", "rhr", 1, RHR_MIN_SD, float),
+        ("hrv", "hrv_rmssd", -1, LN_HRV_MIN_SD, math.log),
+    ):
+        base = personal_base(daily_series, day_str, key, sick_days, min_sd=min_sd, transform=transform)
+        recent = sum(1 for d in daily_series if d.get(key) and recent_start <= d["date"] < day_str)
+        out["recent_days"] = max(out["recent_days"], recent)
+        usable = base is not None and base[2] >= MIN_HISTORY_DAYS and recent >= MIN_HISTORY_DAYS
+        dev = sign * (transform(float(day[key])) - base[0]) / base[1] if usable and day.get(key) else None
+        out[name] = {"value": day.get(key), "base": base if usable else None, "recent": recent, "dev": dev}
+        if dev is not None:
+            devs.append(dev)
+    if devs:
+        out["strain"] = sum(devs) / math.sqrt(len(devs))
+
+    hrv_base = out["hrv"]["base"]
+    if hrv_base:
+        med, sd, _ = hrv_base
+        out["hrv_day_floor_ms"] = round(math.exp(med - sd), 1)
+        out["hrv_band_ms"] = (round(math.exp(med - 0.5 * sd), 1), round(math.exp(med + 0.5 * sd), 1))
+        trend = hrv_trend(daily_series, day_str, sick_days)
+        if trend is not None:
+            out["hrv_trend_ms"] = round(math.exp(trend), 1)
+            out["hrv_trend_low"] = trend < med - 0.5 * sd
+    return out
+
+
+def _body_level(sig: dict[str, Any]) -> str | None:
+    """'ok', 'warn' (suave) o 'alert' (descansa) segun las senales del cuerpo; None si no hay con que comparar."""
+    if sig["strain"] is None:
+        return None
+    rhr, hrv = sig["rhr"]["dev"], sig["hrv"]["dev"]
+    both = rhr is not None and hrv is not None and min(rhr, hrv) >= SECOND_SIGNAL_DEV
+    hrv_low = sig["hrv_trend_low"] or (hrv is not None and hrv >= 1)
+    if both and sig["strain"] >= STRAIN_REST:
+        return "alert"
+    if rhr is not None and round(sig["rhr"]["value"] - sig["rhr"]["base"][0]) >= 4 and hrv_low:
+        return "alert"
+    # HRV sostenidamente baja: solo frena si la de hoy tampoco se ha recuperado.
+    trend_holds = sig["hrv_trend_low"] and hrv is not None and hrv >= SECOND_SIGNAL_DEV
+    single = max(d for d in (rhr, hrv) if d is not None) >= SINGLE_SIGNAL_EASY
+    return "warn" if sig["strain"] >= STRAIN_EASY or single or trend_holds else "ok"
+
+
+def _fmt_dev(dev: float) -> str:
+    return f"{abs(dev):.1f}".replace(".", ",") + f" veces tu variación {'hacia la fatiga' if dev > 0 else 'a favor'}"
+
+
+def _strain_score(strain: float, level: str) -> int:
+    """Pasa la desviacion a la escala 0-100 del anillo: 74 es el limite del verde y 55 el del ambar."""
+    if strain < STRAIN_EASY:
+        raw = 74 + min(21.0, (STRAIN_EASY - strain) * 8.4)
+    else:
+        raw = 74 - (strain - STRAIN_EASY) * 19
+    low, high = {"ok": (74, 95), "warn": (55, MAX_EASY), "alert": (15, MAX_REST)}[level]
+    return max(low, min(high, round(raw)))
+
+
+def _verdict_message(
+    level: str,
+    recovery_bits: list[str],
+    *,
+    load_label: str | None = None,
+    stimulant: bool = False,
+    had_session_yesterday: bool = False,
+    recovery_hours: int | None = None,
+) -> dict[str, str]:
+    """Redacta el consejo de un dia en que el cuerpo se aparta de tu rango."""
+    listed = recovery_bits[0] if len(recovery_bits) == 1 else f"{', '.join(recovery_bits[:-1])} y {recovery_bits[-1]}"
+    parts = [f"Motivo principal: {listed}."]
+    if load_label:
+        parts.append(f"El día anterior tuviste una carga {load_label}, que puede explicarlo.")
+        if recovery_hours:
+            parts.append(f"El reloj estima {recovery_hours} h de recuperación*.")
+    if stimulant:
+        parts.append("El estimulante del día anterior también puede alterar estas medidas.")
+    if not load_label and not stimulant:
+        parts.append(
+            ("El día anterior la carga fue ligera" if had_session_yesterday else "El día anterior fue de descanso")
+            + ": puede ser sueño, estrés o que te estés enfermando. Si tienes síntomas, anótalos en el diario."
+        )
+    parts.append(
+        "Conviene un día suave: caminata, movilidad o trote muy fácil."
+        if level == "warn"
+        else "Prioriza el descanso y acuéstate temprano."
+    )
+    return {
+        "tag": "SIN RECUPERAR",
+        "label": f"Recuperación incompleta · {'entrena suave' if level == 'warn' else 'prioriza descanso'}",
+        "action": " ".join(parts),
+    }
+
+
 def _build_executive_verdict(
     daily_series: list[dict[str, Any]],
     device: dict[str, Any],
@@ -2936,15 +3395,6 @@ def _build_executive_verdict(
         (a for a in (algorithm_audit.get("algorithms") or []) if a.get("id") == "sleep_regularity"),
         {},
     )
-    auto_algo = next(
-        (a for a in (algorithm_audit.get("algorithms") or []) if a.get("id") == "autonomic"),
-        {},
-    )
-    sl_sd = (sleep_algo.get("stats") or {}).get("sd_min")
-    auto_stats = auto_algo.get("stats") or {}
-    hrv_timeline = auto_stats.get("timeline") or []
-    hrv_n = int(auto_stats.get("n") or 0)
-    hrv_mature = bool(auto_stats.get("baseline_mature"))
     late_alerts = cross_analysis.get("late_exercise_alerts") or []
     caf_alerts = cross_analysis.get("caffeine_alerts") or []
     hrv_pending = bool(sync_status.get("today_hrv_pending"))
@@ -2952,9 +3402,11 @@ def _build_executive_verdict(
     daily_by_date = {d["date"]: d for d in daily_series if isinstance(d, dict) and d.get("date")}
     rec_h = device.get("recovery_hours")
     latest_date_global = latest_m["date"] if latest_m else (daily_series[-1]["date"] if daily_series else None)
+    symptom_states = _symptom_states(daily_series)
+    sick_days = set(symptom_states)
 
     def _evaluate_day(m_row: dict[str, Any] | None) -> dict[str, Any]:
-        score_d = 75
+        recovery_bits: list[str] = []
         factors_d: list[str] = []
         insights_d: list[dict[str, Any]] = []
         day_str = m_row.get("date") if m_row else latest_date_global
@@ -2964,7 +3416,10 @@ def _build_executive_verdict(
         day_caf = [ca for ca in caf_alerts if ca.get("date") == day_str or ca.get("night_date") == day_str]
 
         sm = m_row.get("sleep_net_min") if m_row else day_obj.get("sleep_net_min")
-        rd = m_row.get("rhr_delta") if m_row else None
+        sig = _body_signals(daily_series, day_str, sick_days) if day_str else {"strain": None, "recent_days": 0}
+        rhr_sig, hrv_sig = (sig.get(k) or {"dev": None, "base": None, "recent": 0} for k in ("rhr", "hrv"))
+        rhr_dev, hrv_dev = rhr_sig["dev"], hrv_sig["dev"]
+        rd = m_row.get("rhr_delta") if (m_row and rhr_dev is not None) else None
         rhr_base = m_row.get("rhr_baseline") if m_row else None
         rhr_val = m_row.get("rhr") if m_row else day_obj.get("rhr")
         sl_hr_mean = m_row.get("sleep_hr_mean") if m_row else None
@@ -2981,139 +3436,56 @@ def _build_executive_verdict(
         prev_l = float((m_row.get("prev_load") if m_row else 0.0) or 0.0)
         prev_acts = (m_row.get("prev_activities") if m_row else None) or []
 
-        # Media causal previa de pulso nocturno (solo dias < day_str con alineacion fiable)
+        # Pulso nocturno: solo informa. Se compara con noches previas cuya hora tambien sea fiable.
+        hist_start = _days_before(day_str, BASE_WINDOW_DAYS) if day_str else ""
         prior_sl_hrs = [
             float(d_p["sleep_hr"]["mean"])
             for d_p in daily_series
             if day_str is not None
-            and str(d_p.get("date") or "") < day_str
+            and hist_start <= str(d_p.get("date") or "") < day_str
             and isinstance(d_p.get("sleep_hr"), dict)
-            and isinstance(d_p["sleep_hr"].get("mean"), (int, float))
+            and d_p["sleep_hr"]["reliable_alignment"]
+            and d_p["date"] not in sick_days
         ]
         sl_hr_delta = (
             round(float(sl_hr_mean) - (sum(prior_sl_hrs) / len(prior_sl_hrs)), 1)
-            if (sl_hr_aligned and isinstance(sl_hr_mean, (int, float)) and prior_sl_hrs)
+            if (sl_hr_aligned and isinstance(sl_hr_mean, (int, float)) and len(prior_sl_hrs) >= MIN_HISTORY_DAYS)
             else None
         )
-        # SD de sueno estrictamente causal (solo noches <= day_str, evitando data leakage futuro)
-        causal_sleep_mins = [
-            float(d_p["sleep_net_min"])
+        week_sd = _weekly_sleep_sd(daily_series, day_str)
+        week_start = _days_before(day_str, SLEEP_WINDOW_DAYS - 1) if day_str else ""
+        short_nights = sum(
+            1
             for d_p in daily_series
-            if (day_str is None or str(d_p.get("date") or "") <= day_str)
-            and isinstance(d_p.get("sleep_net_min"), (int, float))
-            and d_p["sleep_net_min"] > 0
-        ]
-        if len(causal_sleep_mins) >= 2:
-            c_mu = sum(causal_sleep_mins) / len(causal_sleep_mins)
-            sl_sd_d: float | None = math.sqrt(sum((x - c_mu) ** 2 for x in causal_sleep_mins) / (len(causal_sleep_mins) - 1))
-        else:
-            sl_sd_d = None
+            if week_start <= str(d_p.get("date") or "") <= (day_str or "")
+            and 0 < (d_p.get("sleep_net_min") or 0) < SHORT_NIGHT_MIN
+        )
+        sleep_block = _sleep_message(sm, week_sd, lt90_cl, sp_med)
 
         night_stim_warn = [
             ca for ca in day_caf if ca.get("night_date") == day_str and (ca.get("severe_sleep_delay") or ca.get("multi_stim")) and ca.get("level") == "warn"
         ]
 
+        load_label: str | None = None
+        hrv_bits = []
         if m_row:
-            if sm is not None:
-                if 420 <= sm <= 540:
-                    score_d += 12
-                    factors_d.append("sueño en rango 7–9 h (+12)")
-                elif sm >= 360:
-                    score_d += 4
-                    factors_d.append("sueño 6–7 h (+4)")
-                else:
-                    score_d -= 12
-                    factors_d.append("sueño corto <6 h (−12)")
-
-            # Evaluar rHR frente a basal movil causal + pulso nocturno medio (cuando hr_aligned=True)
-            night_hr_gap = (
-                round(float(sl_hr_mean) - float(rhr_val), 1)
-                if (sl_hr_aligned and isinstance(sl_hr_mean, (int, float)) and isinstance(rhr_val, (int, float)))
-                else None
-            )
-            night_hr_elevated = (sl_hr_delta is not None and sl_hr_delta >= 2.5) or (
-                night_hr_gap is not None and night_hr_gap >= 4.0
-            )
-            if sl_hr_delta is not None and sl_hr_delta >= 2.5:
-                night_hr_gap_s = f"+{sl_hr_delta} vs media previa"
-            elif night_hr_gap is not None and night_hr_gap >= 4.0:
-                night_hr_gap_s = f"+{night_hr_gap} sobre rHR"
-            else:
-                night_hr_gap_s = "elevado"
-
-            if rd is not None:
-                if rd <= 0 and not night_hr_elevated:
-                    score_d += 6
-                    factors_d.append(f"rHR estable vs basal {rhr_base or rhr_val} (+6)")
-                elif rd <= 0 and night_hr_elevated:
-                    score_d -= 4
-                    factors_d.append(f"pulso nocturno medio elevado ({sl_hr_mean} bpm, {night_hr_gap_s}) pese a rHR {rhr_val} (−4)")
-                elif rd == 2:
-                    score_d -= 4
-                    factors_d.append(f"rHR +2 bpm sobre basal {rhr_base} (−4)")
-                elif rd == 3:
-                    score_d -= 10
-                    factors_d.append(f"rHR +3 bpm sobre basal {rhr_base} (−10)")
-                elif rd >= 4:
-                    score_d -= 16
-                    factors_d.append(f"rHR +{rd} bpm sobre basal {rhr_base} (−16)")
-            elif night_hr_elevated:
-                score_d -= 6
-                factors_d.append(f"pulso nocturno medio elevado ({sl_hr_mean} bpm, {night_hr_gap_s}) (−6)")
-
-            if night_stim_warn:
-                score_d -= 6
-                factors_d.append(f"retraso de sueño / carry-over multi-estimulante ({night_stim_warn[0].get('sleep_start_hhmm') or 'tardío'}) (−6)")
-
-            # HRV vs SWC estrictamente causal (solo dias < day_str; sin data leakage futuro ni bono por normalidad)
-            prior_lns = [
-                float(r["ln_rmssd"])
-                for r in hrv_timeline
-                if day_str is not None and str(r.get("date") or "") < day_str and isinstance(r.get("ln_rmssd"), (int, float))
-            ]
-            p_lo_ms: float | None = None
-            p_hi_ms: float | None = None
-            hrv_below_swc = False
-            if isinstance(hrv_val, (int, float)) and hrv_val > 0 and len(prior_lns) >= 3:
-                p_mu = sum(prior_lns) / len(prior_lns)
-                p_sd = math.sqrt(sum((x - p_mu) ** 2 for x in prior_lns) / (len(prior_lns) - 1))
-                p_swc = 0.5 * p_sd
-                p_lo_ms = round(math.exp(p_mu - p_swc), 1)
-                p_hi_ms = round(math.exp(p_mu + p_swc), 1)
-                if len(prior_lns) >= 14:
-                    upto = [
-                        float(r["ln_rmssd"])
-                        for r in hrv_timeline
-                        if str(r.get("date") or "") <= day_str
-                        and isinstance(r.get("ln_rmssd"), (int, float))
-                    ][-7:]
-                    ln_eval = sum(upto) / len(upto) if upto else math.log(hrv_val)
-                    eval_ms = round(math.exp(ln_eval), 1)
-                    if ln_eval < p_mu - p_swc:
-                        hrv_below_swc = True
-                        score_d -= 8
-                        factors_d.append(f"HRV 7d {eval_ms} ms bajo SWC causal {p_lo_ms}–{p_hi_ms} (−8)")
-                    else:
-                        factors_d.append(f"HRV 7d {eval_ms} ms en/sobre SWC causal {p_lo_ms}–{p_hi_ms} (0, sin bono)")
-                else:
-                    if math.log(hrv_val) < p_mu - p_swc:
-                        hrv_below_swc = True
-                        score_d -= 6
-                        factors_d.append(
-                            f"HRV {hrv_val} ms bajo SWC causal {p_lo_ms}–{p_hi_ms} (−6; provisional n={len(prior_lns)}<14)"
-                        )
-                    else:
-                        factors_d.append(
-                            f"HRV {hrv_val} ms en/sobre SWC causal {p_lo_ms}–{p_hi_ms} (0; provisional n={len(prior_lns)}<14, sin bono)"
-                        )
-
-            # Sin bono por SpO2 normal (ausencia de alarma != extra de rendimiento)
-            if lt90_cl > 0:
-                score_d -= 12
-                factors_d.append(f"SpO₂ con {lt90_cl} par(es) consecutivo(s) <90 % (−12)")
-            elif sp_med is not None and sp_med < 94.0:
-                score_d -= 8
-                factors_d.append(f"SpO₂ mediana nocturna baja {sp_med} % (−8)")
+            night_hr_elevated = sl_hr_delta is not None and sl_hr_delta >= 2.5
+            if rhr_dev is not None:
+                factors_d.append(f"pulso en reposo {rhr_val} vs base {rhr_base} ({_fmt_dev(rhr_dev)})")
+                if rhr_dev >= 1:
+                    recovery_bits.append(f"tu pulso en reposo está {rd} bpm sobre tu base")
+            if hrv_dev is not None:
+                factors_d.append(
+                    f"HRV {hrv_val} ms vs base {math.exp(hrv_sig['base'][0]):.1f} ({_fmt_dev(hrv_dev)})"
+                )
+            hrv_low_day = hrv_dev is not None and hrv_dev >= 1
+            if hrv_low_day:
+                hrv_bits.append(f"tu HRV bajó a {hrv_val:g} ms (tu rango de un día empieza en {sig['hrv_day_floor_ms']:g})")
+            if sig["hrv_trend_low"]:
+                hrv_bits.append(
+                    f"{'su' if hrv_low_day else 'tu HRV'} media de 7 días ({sig['hrv_trend_ms']:g} ms) está bajo tu rango (desde {sig['hrv_band_ms'][0]:g})"
+                )
+            recovery_bits.extend(hrv_bits)
 
             prev_date_key = m_row.get("prev_date") if m_row else None
             prev_day_obj = daily_by_date.get(prev_date_key or "", {})
@@ -3123,34 +3495,20 @@ def _build_executive_verdict(
             )["is_multi_stim"]
 
             if prev_b >= 95 or prev_l >= 50:
-                if prev_stim:
-                    # Evitar doble penalizacion (el carry-over del multi-estimulante ya penaliza y ademas infla FC/TRIMP)
-                    score_d -= 4
-                    factors_d.append("carga ayer con TRIMP inflado por multi-estimulante (−4)")
-                else:
-                    score_d -= 8
-                    factors_d.append("carga alta ayer (−8)")
+                load_label = "alta"
             elif prev_b >= 50 or prev_l >= 30:
-                score_d -= 4
-                factors_d.append("carga moderada ayer (−4)")
-            elif not prev_acts:
-                score_d += 2
-                factors_d.append("descanso ayer (+2)")
+                load_label = "moderada"
 
             # ---------- Explicaciones cientificas profundas por metrica del dia ----------
             # 1) rHR
-            rhr_status = (
-                "alert"
-                if (rd is not None and rd >= 4)
-                else ("warn" if ((rd is not None and rd >= 2) or night_hr_elevated) else ("ok" if rd is not None else "info"))
-            )
+            rhr_status = "info" if rhr_dev is None else "alert" if rhr_dev >= 2 else "warn" if rhr_dev >= 1 else "ok"
             rhr_causes: list[str] = []
             if day_late:
                 rhr_causes.append(f"entreno tardío ({day_late[0]['gap_label']} antes de dormir)")
             if night_stim_warn:
                 rhr_causes.append(f"multi-estimulante / retraso sueño ({night_stim_warn[0].get('sleep_start_hhmm')})")
             if night_hr_elevated:
-                rhr_causes.append(f"pulso medio nocturno alto ({sl_hr_mean} bpm, {night_hr_gap_s})")
+                rhr_causes.append(f"pulso medio nocturno alto ({sl_hr_mean} bpm, +{sl_hr_delta} vs tus noches previas)")
             if prev_b >= 50 or prev_l >= 30:
                 rhr_causes.append(f"carga del día anterior (TRIMP cal. {round(prev_b, 1)})")
             if sm is not None and sm < 390:
@@ -3166,17 +3524,21 @@ def _build_executive_verdict(
                         f"{'+' if rd > 0 else ''}{rd} bpm vs basal {rhr_base}"
                         + (f" · FC sueño {sl_hr_mean}" if sl_hr_mean is not None else "")
                         if rd is not None
-                        else "Sin basal previa"
+                        else (
+                            f"Base en construcción ({rhr_sig['recent']} de {MIN_HISTORY_DAYS} días recientes)"
+                            if rhr_sig["base"] is None
+                            else "Sin dato de este día"
+                        )
                     ),
                     "status": rhr_status,
-                    "status_label": "Elevado" if rhr_status in ("warn", "alert") else ("Estable" if rhr_status == "ok" else "Sin dato"),
-                    "evidence": "[medido] rHR vs basal móvil causal 7–14d (Buchheit 2014)",
-                    "meaning": "Refleja el tono simpático y el coste cardiovascular basal al dormir. Se compara frente a tu mediana móvil causal (no solo ayer) junto con la FC media nocturna.",
+                    "status_label": {"alert": "Elevado", "warn": "Algo alto", "ok": "Estable"}.get(rhr_status, "Sin dato"),
+                    "evidence": "[medido] rHR vs tu mediana de 28 días (Buchheit 2014)",
+                    "meaning": "Refleja el tono simpático y el coste cardiovascular basal al dormir. Se compara con tu mediana de los 28 días previos, sin días con síntomas, y con cuánto suele variar.",
                     "why": f"Asociado a: {', '.join(rhr_causes)}.",
                     "recommendation": (
                         "Prioriza intensidad baja (Z1–Z2 o movilidad), hidratación, cero estimulantes hoy y terminar entrenos >4 h antes de dormir."
                         if rhr_status in ("warn", "alert")
-                        else "Respuesta cardiovascular basal estable; puedes entrenar según plan."
+                        else "Tu pulso en reposo no pide frenar."
                     ),
                     "source": "Buchheit (2014, Front. Physiol.) · Leota et al. (2025, Nat. Commun.)",
                 }
@@ -3197,10 +3559,10 @@ def _build_executive_verdict(
                     "evidence": "[medido] duración · [límite] fases ópticas*",
                     "meaning": "La duración total y la regularidad de horarios tienen alta validez en muñeca y predicen recuperación y riesgo cardiometabólico mejor que los porcentajes de fases PPG* (50–75 % precisión vs PSG).",
                     "why": (
-                        f"Tu variabilidad causal de duración hasta este día es ±{round(sl_sd_d)} min"
-                        + (" (irregularidad alta >90 min)." if isinstance(sl_sd_d, (int, float)) and sl_sd_d > 90 else ".")
-                        if isinstance(sl_sd_d, (int, float))
-                        else "Aún se acumulan noches para medir regularidad."
+                        f"En los últimos 7 días tus horas de sueño variaron ±{round(week_sd)} min"
+                        + (" (irregularidad alta >90 min)." if week_sd > 90 else ".")
+                        if week_sd is not None
+                        else f"Hacen falta {MIN_WEEK_NIGHTS} noches en los últimos 7 días para medir la regularidad."
                     ),
                     "recommendation": "Mantén una hora fija de acostarte y despertar (ventana ±30–45 min) en lugar de compensar solo el fin de semana (Depner 2019).",
                     "source": "Depner et al. (2019, Curr. Biol.) · Windred et al. (2024, Sleep) · Miller (2022)",
@@ -3208,36 +3570,52 @@ def _build_executive_verdict(
             )
 
             # 3) HRV
-            prior_hrv_n = len(prior_lns)
-            prior_hrv_mature = prior_hrv_n >= 14
-            hrv_status = "warn" if hrv_below_swc else ("ok" if isinstance(hrv_val, (int, float)) else "info")
+            band = sig.get("hrv_band_ms")
+            hrv_n = hrv_sig["base"][2] if hrv_sig["base"] else 0
+            trend_ms = sig.get("hrv_trend_ms")
+            trend_txt = f"media 7d {trend_ms:g} ms" if trend_ms is not None else "sin media de 7 días"
             insights_d.append(
                 {
                     "id": "hrv",
                     "title": "HRV autonómica (rMSSD)",
                     "value": f"{hrv_val} ms" if isinstance(hrv_val, (int, float)) else "Pendiente",
                     "delta": (
-                        f"SWC previa {p_lo_ms}–{p_hi_ms} ms (n={prior_hrv_n})"
-                        if p_lo_ms is not None and p_hi_ms is not None
-                        else f"n={prior_hrv_n} noches previas"
+                        f"{trend_txt} · rango {band[0]:g}–{band[1]:g} (n={hrv_n})"
+                        if band
+                        else f"Base en construcción ({hrv_sig['recent']} de {MIN_HISTORY_DAYS} noches recientes)"
                     ),
-                    "status": hrv_status,
-                    "status_label": "Bajo SWC previa" if hrv_below_swc else ("Dentro/sobre SWC" if isinstance(hrv_val, (int, float)) else "Pendiente"),
-                    "evidence": "[algoritmo validado] Plews/Buchheit · " + ("base madura" if prior_hrv_mature else f"[límite] provisional n={prior_hrv_n}<14"),
-                    "meaning": "ln(rMSSD) estima la modulación parasimpática vagal. La banda SWC (±0,5·SD) filtra el ruido diario (~10–12 %) y se calcula sin incluir este día para evitar sesgo circular.",
+                    "status": (
+                        "warn" if (sig["hrv_trend_low"] or hrv_low_day) else "ok" if hrv_dev is not None else "info"
+                    ),
+                    "status_label": (
+                        "Baja sostenida"
+                        if sig["hrv_trend_low"]
+                        else "Baja hoy"
+                        if hrv_low_day
+                        else "En tu rango"
+                        if hrv_dev is not None
+                        else "Pendiente"
+                        if not isinstance(hrv_val, (int, float))
+                        else "Sin base"
+                    ),
+                    "evidence": "[algoritmo publicado] banda para la media de 7 días (Plews/Buchheit) · "
+                    + ("base madura" if hrv_n >= 14 else f"[límite] provisional n={hrv_n}<14"),
+                    "meaning": "ln(rMSSD) estima la modulación parasimpática vagal. La banda (±0,5 de tu variación) juzga la media de 7 días; una noche suelta varía mucho más, así que solo cuenta como baja si se aparta más de 1 vez tu variación.",
                     "why": (
-                        "Cayó por debajo de tu SWC previa, señal compatible con fatiga autonómica aguda."
-                        if hrv_below_swc
-                        else (
-                            "Permanece dentro o sobre tu banda previa (sin bono artificial por normalidad; no anula una subida de rHR)."
-                            if isinstance(hrv_val, (int, float))
-                            else "Intervals.icu aún no ha recibido el dato HRV de esta noche."
-                        )
+                        f"Tu media de 7 días está bajo tu rango (desde {band[0]:g} ms), señal compatible con fatiga acumulada."
+                        if sig["hrv_trend_low"]
+                        else f"El valor de hoy está bajo tu rango de un día (desde {sig['hrv_day_floor_ms']:g} ms), aunque la media de 7 días no."
+                        if hrv_low_day
+                        else "Está dentro de lo que sueles variar de un día a otro."
+                        if hrv_dev is not None
+                        else f"Hacen falta {MIN_HISTORY_DAYS} noches previas para comparar este valor contigo."
+                        if isinstance(hrv_val, (int, float))
+                        else "Intervals.icu aún no ha recibido el dato HRV de esta noche."
                     ),
                     "recommendation": (
-                        "Reduce carga intensa hoy y evalúa tendencia de 3–7 días antes de sacar conclusiones fuertes."
-                        if hrv_below_swc
-                        else "Sigue acumulando noches hasta n≥14 para usar la media móvil 7d ln(rMSSD) como referencia estable."
+                        "Baja la intensidad y mira si se recupera en los próximos días."
+                        if (sig["hrv_trend_low"] or hrv_low_day)
+                        else "Sigue midiendo cada noche: con 14 o más el rango es más estable."
                     ),
                     "source": "Plews et al. (2012, 2014) · Buchheit (2014) · Manresa-Rocamora et al. (2021)",
                 }
@@ -3263,7 +3641,7 @@ def _build_executive_verdict(
                     "recommendation": (
                         "Verifica ajuste de correa; si se repite en varias noches o hay somnolencia diurna, consulta evaluación clínica (PSG)."
                         if sp_status in ("warn", "alert")
-                        else "Sin señales de alarma en tendencia basal; no suma puntos extra al índice de recuperación."
+                        else "Sin señales de alarma en tendencia basal; no entra en el índice de entreno."
                     ),
                     "source": "ISO 80601-2-61 / AASM (promediado PSG ≤3 s vs suavizado muñeca)",
                 }
@@ -3308,13 +3686,22 @@ def _build_executive_verdict(
             )
 
             # 6) Cronobiología (<4 h + cafeína)
-            ch_warn = bool(day_late) or any(c.get("level") == "warn" for c in day_caf)
-            ch_info = any(c.get("level") == "info" for c in day_caf)
+            bed_rel = day_obj.get("sleep_start_rel_min")
+            bed_known = isinstance(bed_rel, (int, float))
+            bed_very_late = bed_known and bed_rel >= 120  # 02:00 o despues
+            bed_late = bed_known and 30 <= bed_rel < 120  # 00:30-01:59
+            ch_conflict = bool(day_late) or any(c.get("level") == "warn" for c in day_caf)
+            ch_warn = ch_conflict or bed_very_late
+            ch_info = any(c.get("level") == "info" for c in day_caf) or bed_late or not bed_known
             ch_status = "warn" if ch_warn else ("info" if ch_info else "ok")
             ch_val = (
                 f"Brecha {day_late[0]['gap_label']}"
                 if day_late
-                else (day_caf[0]["badge_label"] if day_caf else "Sin conflicto")
+                else (
+                    day_caf[0]["badge_label"]
+                    if day_caf
+                    else (f"Te dormiste a las {day_obj.get('sleep_start')}" if bed_known else "Sin hora de dormir")
+                )
             )
             ch_why_parts: list[str] = []
             if day_late:
@@ -3323,6 +3710,10 @@ def _build_executive_verdict(
                 )
             if day_caf:
                 ch_why_parts.append(day_caf[0]["threshold_note"])
+            if bed_very_late or bed_late:
+                ch_why_parts.append(f"Te dormiste a las {day_obj.get('sleep_start')}")
+            elif not bed_known:
+                ch_why_parts.append("BioSync no trajo la hora de dormir de esta noche, así que no se puede evaluar")
             insights_d.append(
                 {
                     "id": "chrono",
@@ -3330,68 +3721,181 @@ def _build_executive_verdict(
                     "value": ch_val,
                     "delta": f"{len(day_late)} alerta <4h · {len(day_caf)} cruce cafeína",
                     "status": ch_status,
-                    "status_label": "Interferencia probable" if ch_status == "warn" else ("Vigilar margen" if ch_status == "info" else "Alineado"),
-                    "evidence": "[algoritmo validado] Leota 2025 · Gardiner 2023",
+                    "status_label": (
+                        "Interferencia probable"
+                        if ch_conflict
+                        else (
+                            "Muy tarde"
+                            if bed_very_late
+                            else (
+                                "Vigilar margen"
+                                if any(c.get("level") == "info" for c in day_caf)
+                                else ("Algo tarde" if bed_late else ("Alineado" if bed_known else "Sin dato"))
+                            )
+                        )
+                    ),
+                    "evidence": "[medido] hora de dormir · [algoritmo validado] Leota 2025 · Gardiner 2023",
                     "meaning": "Entrenar intenso a <4 h del sueño eleva la FC nocturna y retrasa el inicio del sueño; la cafeína recorta sueño total (−45 min medio) y profundo (−11,4 min) si se toma dentro de 8,8–13,2 h.",
                     "why": " · ".join(ch_why_parts) if ch_why_parts else "Sin entrenos tardíos (<4 h) ni cafeína tardía registrados para este día.",
                     "recommendation": (
                         "Adelanta la sesión intensa o la toma de pre-entreno en los próximos días y observa mañana tu rHR y latencia."
-                        if ch_status in ("warn", "info")
-                        else "Buen margen circadiano entre entrenamiento, estimulantes y hora de dormir."
+                        if (day_late or day_caf) and ch_status != "ok"
+                        else (
+                            "Adelanta la hora de dormir poco a poco y mantenla parecida todos los días."
+                            if (bed_very_late or bed_late)
+                            else (
+                                "Buen margen entre entrenamiento, estimulantes y hora de dormir."
+                                if bed_known
+                                else "Abre BioSync en el reloj cada mañana para guardar la hora de dormir."
+                            )
+                        )
                     ),
                     "source": "Leota et al. (2025, Nat. Commun.) · Gardiner et al. (2023, Sleep Med. Rev.)",
                 }
             )
-
-        if isinstance(sl_sd_d, (int, float)) and sl_sd_d > 90:
-            score_d -= 6
-            factors_d.append(f"irregularidad sueño ±{round(sl_sd_d)}m (−6)")
-        elif isinstance(sl_sd_d, (int, float)) and sl_sd_d > 60:
-            score_d -= 3
-            factors_d.append(f"regularidad moderada ±{round(sl_sd_d)}m (−3)")
-
-        score_d = max(15, min(98, int(round(score_d))))
-        if score_d >= 74:
-            st_lvl = "ok"
-            st_lbl = "Señales estables · carga moderada-alta viable"
-            headline = "Buena base autonómica para entrenar"
-        elif score_d >= 55:
-            st_lvl = "warn"
-            st_lbl = "Fatiga activa · prioriza sesión suave"
-            headline = "Prioriza sesión suave y recuperación temprana"
-        else:
-            st_lvl = "alert"
-            st_lbl = "Fatiga elevada · recuperación prioritaria"
-            headline = "Fatiga acumulada · prioriza descanso hoy"
 
         late_bit_d = (
             f" Alerta <4 h (Leota 2025): tu sesión terminó {day_late[0]['gap_label']} antes de dormir ({day_late[0]['act_end_hhmm']} → {day_late[0]['sleep_start_hhmm']})."
             if day_late
             else ""
         )
-        if st_lvl == "ok":
-            act_txt_d = (
-                "Señales nocturnas estables. Puedes entrenar normal (aeróbico o fuerza), "
-                f"manteniendo horario regular esta noche.{late_bit_d}"
+        is_latest = day_str == latest_date_global
+        extra_hrv_d = " Provisional hasta confirmar HRV de hoy." if (hrv_pending and is_latest) else ""
+        cause_d: str | None = None
+        level_d = _body_level(sig)
+        final_score: int | None = _strain_score(sig["strain"], level_d) if level_d else None
+        in_range = [
+            name
+            for name, good in (
+                ("tu pulso en reposo", rhr_dev is not None and rhr_dev < 1),
+                ("tu HRV", hrv_dev is not None and not hrv_bits),
             )
-        elif st_lvl == "warn":
-            extra_hrv_d = " Provisional hasta confirmar HRV de hoy." if (hrv_pending and day_str == latest_date_global) else ""
-            rec_txt_d = f" (reloj estima {rec_h} h*)" if (rec_h and day_str == latest_date_global) else ""
-            act_txt_d = (
-                f"Carga aguda reciente{rec_txt_d}: conviene día suave (caminata, movilidad o Z1–Z2 corta) "
-                f"y terminar entrenos >4 h antes de dormir.{late_bit_d}{extra_hrv_d}"
-            )
+            if good
+        ]
+        subject = " y ".join(in_range)
+        range_note = (
+            f"{subject[:1].upper()}{subject[1:]} {'están' if len(in_range) > 1 else 'está'} en tu rango habitual."
+            if in_range
+            else ""
+        )
+        off_notes = [f"{b[:1].upper()}{b[1:]}." for b in recovery_bits]
+        sleep_cap = sm is not None and (
+            sm < VERY_SHORT_NIGHT_MIN or (sm < SHORT_NIGHT_MIN and short_nights >= MAX_SHORT_NIGHTS)
+        )
+        if level_d is None:
+            # Sin base propia o sin datos del dia no se juzga: mejor callar que inventar un permiso o un freno.
+            st_lvl = "info"
+            hist_n = sig["recent_days"]
+            if hist_n < MIN_HISTORY_DAYS:
+                st_tag = "SIN HISTORIAL"
+                st_lbl = f"Sin veredicto · {hist_n} de {MIN_HISTORY_DAYS} días"
+                act_txt_d = (
+                    f"Hacen falta {MIN_HISTORY_DAYS} días con pulso en reposo o HRV en los últimos {HISTORY_WINDOW_DAYS} para compararte contigo. "
+                    "Mientras tanto, guíate por cómo te sientes."
+                )
+            elif rhr_val or hrv_val:
+                st_tag = "SIN HISTORIAL"
+                st_lbl = "Sin veredicto · pocos días sanos"
+                act_txt_d = (
+                    f"Los días con síntomas no sirven para compararte y quedan menos de {MIN_HISTORY_DAYS} días sanos "
+                    f"en los últimos {BASE_WINDOW_DAYS}. Vuelve poco a poco y guíate por cómo te sientes."
+                )
+            else:
+                st_tag = "SIN DATOS"
+                st_lbl = "Sin veredicto · faltan pulso y HRV"
+                act_txt_d = "No hay pulso en reposo ni HRV de este día. Sincroniza el reloj o guíate por cómo te sientes."
+        elif level_d == "ok" and sleep_cap:
+            # El sueno no resta puntos, pero impide el verde.
+            final_score = MAX_EASY
+            st_lvl = "warn"
+            cause_d = "sleep"
+            st_tag = "POCO SUEÑO"
+            if sm < VERY_SHORT_NIGHT_MIN:
+                factors_d.append(f"menos de 4 h de sueño (tope {MAX_EASY})")
+                st_lbl = "Dormiste muy poco · solo algo suave"
+                reason = f"Motivo principal: dormiste {_fmt_hours(sm)}."
+                advice_d = "Haz solo algo suave, como caminata o movilidad, o descansa."
+            else:
+                factors_d.append(f"{short_nights} noches de menos de 6 h en 7 días (tope {MAX_EASY})")
+                st_lbl = "Varias noches cortas · solo sesión corta"
+                reason = f"Motivo principal: llevas {short_nights} noches de menos de 6 h en los últimos 7 días."
+                advice_d = "Si entrenas, que sea corto y sin buscar marcas."
+            act_txt_d = " ".join(x for x in (reason, range_note, *off_notes, advice_d) if x) + f"{late_bit_d}{extra_hrv_d}"
+        elif level_d == "ok":
+            st_lvl = "ok"
+            st_tag = "ENTRENA"
+            st_lbl = "Puedes entrenar"
+            tips: list[str] = list(off_notes)
+            if load_label == "alta":
+                st_lbl = "Puedes entrenar · alterna la carga"
+                tips.append("El día anterior la carga fue alta: hoy haz algo distinto o más suave.")
+            if hrv_bits:
+                st_lbl = "Puedes entrenar · baja la intensidad"
+                tips.append("Baja la intensidad.")
+            elif off_notes:
+                tips.append("Por sí solo no basta para frenarte.")
+            if night_stim_warn:
+                tips.append("Tomaste un estimulante y te dormiste tarde: hoy evítalo.")
+            if sm is None:
+                tips.append("No llegó el sueño de esta noche: si dormiste menos de 4 h, haz solo algo suave.")
+            elif sm < SHORT_NIGHT_MIN:
+                st_lbl = "Puedes entrenar · sesión más corta"
+                tips.append(f"Como dormiste {_fmt_hours(sm)}, haz una sesión más corta y, si puedes, temprano.")
+            if not tips:
+                tips.append("Entrena normal.")
+            act_txt_d = " ".join(x for x in (range_note, *tips) if x) + f"{late_bit_d}{extra_hrv_d}"
         else:
-            act_txt_d = f"Varias señales marcan fatiga acumulada. Prioriza descanso y sueño temprano.{late_bit_d}"
+            st_lvl = level_d
+            cause_d = "recovery"
+            msg = _verdict_message(
+                st_lvl,
+                recovery_bits,
+                load_label=load_label,
+                stimulant=bool(night_stim_warn),
+                had_session_yesterday=bool(prev_acts),
+                recovery_hours=rec_h if is_latest else None,
+            )
+            st_tag, st_lbl, act_txt_d = msg["tag"], msg["label"], msg["action"]
+            if sm is not None and sm < VERY_SHORT_NIGHT_MIN:
+                act_txt_d += f" Además, dormiste solo {_fmt_hours(sm)}."
+            act_txt_d += f"{late_bit_d}{extra_hrv_d}"
+
+        # Con sintomas el indice no se aplica: ningun pulso ni HRV normal da permiso para entrenar.
+        symptoms = symptom_states.get(day_str or "")
+        index_without = final_score
+        if symptoms:
+            msg = _symptom_message(symptoms)
+            final_score = None
+            st_lvl, st_tag, st_lbl, act_txt_d = msg["level"], "SÍNTOMAS", msg["label"], msg["action"]
+            cause_d = "symptoms"
+            for ins in insights_d:
+                if ins["id"] in ("rhr", "hrv", "load"):
+                    ins["recommendation"] = "Con síntomas registrados, no te guíes por este dato para entrenar."
 
         return {
             "date": day_str,
-            "readiness_score": score_d,
+            "symptoms": symptoms,
+            "readiness_score": final_score,
             "status_level": st_lvl,
+            "status_tag": st_tag,
             "status_label": st_lbl,
-            "headline": headline,
+            "main_cause": cause_d,
             "action_text": act_txt_d,
-            "formula_note": "[heurística local no validada] Base 75 + sueño + ΔrHR + HRV vs SWC + penalización SpO₂ (solo clústeres <90 % o mediana <94 %, sin bono por normalidad) + carga T-1 + regularidad: "
+            "sleep": sleep_block,
+            # Solo los avisos de este dia (la sesion/toma o la noche que le sigue); los demas quedan en el historial.
+            "late_exercise_alerts": [la for la in late_alerts if day_str in (la.get("date"), la.get("night_date"))],
+            "caffeine_alerts": day_caf,
+            "formula_note": f"[heurística local no validada] Desviación combinada: cuánto se apartan tu pulso en reposo y tu HRV de tu propia variación (mediana de {BASE_WINDOW_DAYS} días, sin días con síntomas). Suave desde 1,5 (o 2 en una sola señal); descanso desde 2,5 si las dos coinciden. La carga y los estimulantes no restan: explican. El sueño solo impide el verde (tope {MAX_EASY}) con menos de 4 h o con 3 noches de menos de 6 h en 7 días. "
+            + (f"Este día: {sig['strain']:.1f}. ".replace(".", ",", 1) if sig["strain"] is not None else "")
+            + (
+                "Con síntomas registrados el índice no se aplica"
+                + (f" (sin ellos habría dado {index_without}). " if index_without is not None else ". ")
+                if symptoms
+                else f"Sin veredicto ({sig['recent_days']} días con dato en los últimos {HISTORY_WINDOW_DAYS}; mínimo {MIN_HISTORY_DAYS}). "
+                if final_score is None
+                else ""
+            )
+            + "Factores de este día: "
             + (", ".join(factors_d) if factors_d else "sin datos suficientes"),
             "insights": insights_d,
         }
@@ -3401,6 +3905,13 @@ def _build_executive_verdict(
         d_key = row_m.get("date")
         if d_key:
             by_day_verdicts[d_key] = _evaluate_day(row_m)
+    # Un dia con sintomas tiene consejo aunque el reloj no haya enviado la noche.
+    for d_key in symptom_states:
+        if d_key not in by_day_verdicts:
+            by_day_verdicts[d_key] = _evaluate_day(
+                {"date": d_key, "sleep_net_min": daily_by_date.get(d_key, {}).get("sleep_net_min")}
+            )
+            latest_date_global = max(latest_date_global or d_key, d_key)
 
     latest_eval = by_day_verdicts.get(latest_date_global or "") or _evaluate_day(latest_m)
     score = latest_eval["readiness_score"]
@@ -3432,7 +3943,7 @@ def _build_executive_verdict(
             "title": "Impacto del último trote",
             "level": "info",
             "metric": "Sin trote reciente",
-            "text": "Aún no hay sesiones de tipo Run o VirtualRun en la ventana cargada.",
+            "text": "Aún no hay trotes en la ventana cargada (las caminatas en banda no cuentan).",
         }
 
     # Tarjeta 3: Calidad nocturna, oxigenacion y respiracion
@@ -3469,10 +3980,14 @@ def _build_executive_verdict(
         "date": latest_date_global,
         "readiness_score": score,
         "is_heuristic": True,
-        "heuristic_label": "Índice heurístico local (pesos no validados clínicamente)",
-        "hrv_pending_badge": "Provisional: HRV de hoy pendiente" if hrv_pending else None,
+        "heuristic_label": "Índice de entreno · heurística local (límites no validados clínicamente)",
+        "hrv_pending_badge": "Provisional: HRV de hoy pendiente" if hrv_pending and not latest_eval["symptoms"] else None,
         "status_level": status_level,
+        "status_tag": latest_eval["status_tag"],
         "status_label": status_label,
+        "main_cause": latest_eval["main_cause"],
+        "symptoms": latest_eval["symptoms"],
+        "sleep": latest_eval["sleep"],
         "late_exercise_alerts": late_alerts,
         "caffeine_alerts": caf_alerts,
         "formula_note": latest_eval["formula_note"],
@@ -3482,7 +3997,11 @@ def _build_executive_verdict(
                 "id": "today_action",
                 "title": "Qué hacer hoy",
                 "level": status_level,
-                "metric": f"Heurística local {score}/100",
+                "metric": f"Heurística local {score}/100"
+                if score is not None
+                else "Síntomas registrados"
+                if latest_eval["symptoms"]
+                else "Sin veredicto",
                 "text": act_text,
             },
             run_card,
@@ -3505,6 +4024,7 @@ def build_agent_brief_markdown(overview: dict[str, Any]) -> str:
         f"- [algoritmo propietario*] vo2Max*={dev.get('vo2max')}, trainingLoad*={dev.get('training_load_watch')}, recovery_h*={dev.get('recovery_hours')}, PAI*={dev.get('pai_total')}, batería={dev.get('battery')}%",
         f"- [medido] Media 7d: sueño={r7.get('sleep_avg_min')}m ({r7.get('sleep_nights')}n), rHR={r7.get('rhr_avg')} bpm, HRV={r7.get('hrv_avg')} ms ({r7.get('hrv_nights')}n), carga 7d={r7.get('load_total')}",
         "- [límite] Frecuencia respiratoria nocturna: null (no exportada por el reloj ni por Intervals.icu).",
+        "- [límite] Este paquete no incluye los síntomas del diario: pregúntalos antes de interpretar el pulso o la HRV.",
         "",
         "## Serie diaria (últimos 10 días)",
         "| Fecha | Sueño neto | Fases* (D/R/L/W) | Horario | rHR | HRV | SpO2 med/p05 (pares <90) | Estrés* | PAI* | Carga | Diario |",

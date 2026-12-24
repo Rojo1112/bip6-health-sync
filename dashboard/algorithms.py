@@ -8,12 +8,12 @@ Separa estrictamente en cada salida:
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 import json
 import math
 from pathlib import Path
 import re
-from typing import Any
+from typing import Any, Callable
 
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
@@ -121,6 +121,55 @@ def _calc_pahr_decoupling(
     }
 
 
+BASE_WINDOW_DAYS = 28
+TREND_WINDOW_DAYS = 7
+MIN_TREND_NIGHTS = 3
+# Pisos de variacion: con pocos dias muy parecidos, la dispersion medida saldria irrealmente pequena.
+RHR_MIN_SD = 2.0
+LN_HRV_MIN_SD = 0.10
+
+
+def personal_base(
+    daily_series: list[dict[str, Any]],
+    day_str: str,
+    key: str,
+    sick_days: set[str],
+    *,
+    min_sd: float,
+    transform: Callable[[float], float] = float,
+) -> tuple[float, float, int] | None:
+    """(mediana, variacion normal, dias) de los 28 dias previos a day_str, sin los dias con sintomas.
+
+    Mediana y MAD en lugar de media y SD: unos pocos dias raros que nadie anoto casi no mueven el rango.
+    """
+    start = (date.fromisoformat(day_str) - timedelta(days=BASE_WINDOW_DAYS)).isoformat()
+    vals = sorted(
+        transform(float(d[key]))
+        for d in daily_series
+        if start <= d["date"] < day_str and d["date"] not in sick_days and (d.get(key) or 0) > 0
+    )
+    if not vals:
+        return None
+    med = _median(vals)
+    return med, max(min_sd, 1.4826 * _median(sorted(abs(v - med) for v in vals))), len(vals)
+
+
+def hrv_trend(daily_series: list[dict[str, Any]], day_str: str, sick_days: set[str]) -> float | None:
+    """Media de ln(rMSSD) de los ultimos 7 dias, incluido day_str. Con menos de 3 noches no hay tendencia."""
+    start = (date.fromisoformat(day_str) - timedelta(days=TREND_WINDOW_DAYS - 1)).isoformat()
+    lns = [
+        math.log(float(d["hrv_rmssd"]))
+        for d in daily_series
+        if start <= d["date"] <= day_str and d["date"] not in sick_days and (d.get("hrv_rmssd") or 0) > 0
+    ]
+    return sum(lns) / len(lns) if len(lns) >= MIN_TREND_NIGHTS else None
+
+
+def _median(ordered: list[float]) -> float:
+    mid = len(ordered) // 2
+    return ordered[mid] if len(ordered) % 2 else (ordered[mid - 1] + ordered[mid]) / 2.0
+
+
 def _load_stream_map(data_dir: Path, activity_id: str) -> dict[str, list[Any]]:
     if not SAFE_ID_RE.match(activity_id):
         return {}
@@ -157,31 +206,29 @@ def build_algorithm_audit(
     device: dict[str, Any],
     latest_watch_payload: dict[str, Any],
     spo2_series: list[dict[str, Any]],
+    sick_days: set[str],
 ) -> dict[str, Any]:
     """Ejecuta y audita 4 algoritmos abiertos contra los algoritmos cerrados del Amazfit Bip 6."""
     # 1) RECUPERACION AUTONOMICA: Plews (2012/2014) + Buchheit (2014) + Manresa-Rocamora (2021) + PAI (Nauman/HUNT)
     hrv_rows = [d for d in daily_series if isinstance(d.get("hrv_rmssd"), (int, float)) and d["hrv_rmssd"] > 0]
-    lns = [math.log(float(d["hrv_rmssd"])) for d in hrv_rows]
-    ln_mu = _mean(lns)
-    ln_sd = _sample_sd(lns)
-    cv_pct = round((ln_sd / ln_mu) * 100.0, 2) if (ln_mu and ln_sd is not None) else None
-    swc = round(0.5 * ln_sd, 4) if ln_sd is not None else None
-    swc_lo_ms = round(math.exp(ln_mu - swc), 1) if (ln_mu is not None and swc is not None) else None
-    swc_hi_ms = round(math.exp(ln_mu + swc), 1) if (ln_mu is not None and swc is not None) else None
-
     hrv_timeline: list[dict[str, Any]] = []
+    base = None
     for d in hrv_rows:
         hv = float(d["hrv_rmssd"])
         lnv = math.log(hv)
         rhr = d.get("rhr")
         rr_s = (60.0 / float(rhr)) if (isinstance(rhr, (int, float)) and rhr > 0) else None
         ratio = round(lnv / rr_s, 2) if rr_s else None
-        zone = "in_swc"
-        if ln_mu is not None and swc is not None:
-            if lnv < ln_mu - swc:
-                zone = "below_swc"
-            elif lnv > ln_mu + swc:
-                zone = "above_swc"
+        # La banda de ±0,5 desviaciones es para la media de 7 dias, no para una noche suelta.
+        base = personal_base(daily_series, d["date"], "hrv_rmssd", sick_days, min_sd=LN_HRV_MIN_SD, transform=math.log)
+        trend = hrv_trend(daily_series, d["date"], sick_days)
+        zone = "no_base"
+        if base and base[2] >= 7 and trend is not None:
+            zone = (
+                "below_swc"
+                if trend < base[0] - 0.5 * base[1]
+                else "above_swc" if trend > base[0] + 0.5 * base[1] else "in_swc"
+            )
         hrv_timeline.append(
             {
                 "date": d["date"],
@@ -189,9 +236,14 @@ def build_algorithm_audit(
                 "ln_rmssd": round(lnv, 3),
                 "rhr": rhr,
                 "ln_over_rr": ratio,
+                "trend_ms": round(math.exp(trend), 1) if trend is not None else None,
                 "zone": zone,
             }
         )
+    ln_med, ln_sd, base_n = base or (None, None, 0)
+    swc_lo_ms = round(math.exp(ln_med - 0.5 * ln_sd), 1) if ln_med is not None else None
+    swc_hi_ms = round(math.exp(ln_med + 0.5 * ln_sd), 1) if ln_med is not None else None
+    cv_pct = round(ln_sd / ln_med * 100.0, 2) if ln_med else None
 
     latest_hrv_row = hrv_timeline[-1] if hrv_timeline else None
     below_days = [r["date"] for r in hrv_timeline if r["zone"] == "below_swc"]
@@ -210,7 +262,7 @@ def build_algorithm_audit(
         "verdict_vs_watch": "Mejor en transparencia y señal/ruido",
         "verdict_level": "ok",
         "paper": "Plews et al. (2012, EJAP; 2014, IJSPP) · Buchheit (2014, Front. Physiol.) · Manresa-Rocamora et al. (2021, IJERPH) · Nauman / HUNT (PAI*)",
-        "formula": "ln(rMSSD), CV = SD/media, SWC = ±0,5·SD (provisional si n<14–30) y ratio ln(rMSSD)/RR_s",
+        "formula": "Media de 7 días de ln(rMSSD) contra tu banda: mediana ±0,5·variación (MAD) de los 28 días previos, sin días con síntomas",
         "watch_side": {
             "name": "Amazfit Bip 6 (Zepp*)",
             "value": f"Rec. {device.get('recovery_hours') or '—'} h* · PAI 7d {device.get('pai_total') or '—'}* · Pts sueño {last_sleep_score or '—'}*",
@@ -218,11 +270,11 @@ def build_algorithm_audit(
         },
         "open_side": {
             "name": "Algoritmo validado (Plews/Buchheit)",
-            "value": f"SWC {swc_lo_ms or '—'}–{swc_hi_ms or '—'} ms · CV {cv_pct or '—'} % (n={len(hrv_rows)}, provisional)",
+            "value": f"Banda {swc_lo_ms or '—'}–{swc_hi_ms or '—'} ms · CV {cv_pct or '—'} % (n={base_n} noches{'' if base_n >= 14 else ', provisional'})",
             "feedback": (
-                f"[algoritmo validado] Con n={len(hrv_rows)} noches (mínimo ≥3/sem de Plews 2014; línea base sólida desde n≥14–30), "
-                f"tu banda SWC provisional es {swc_lo_ms or '—'}–{swc_hi_ms or '—'} ms. "
-                f"Bajo SWC: {', '.join(below_days) or 'ninguna'}. Sobre SWC: {', '.join(above_days) or 'ninguna'}. "
+                f"[algoritmo publicado] Con n={base_n} noches previas (mínimo ≥3/sem de Plews 2014; línea base sólida desde n≥14–30), "
+                f"la banda para tu media de 7 días es {swc_lo_ms or '—'}–{swc_hi_ms or '—'} ms. "
+                f"Media bajo la banda: {', '.join(below_days) or 'ninguna'}. Sobre la banda: {', '.join(above_days) or 'ninguna'}. "
                 f"Ratio ln(rMSSD)/RR_s en {ratio_rng}. No decidas por 1 sola noche (ruido diario ~10–12 % en rMSSD)."
             ),
         },
@@ -234,8 +286,7 @@ def build_algorithm_audit(
         ],
         "stats": {
             "n": len(hrv_rows),
-            "baseline_mature": len(hrv_rows) >= 14,
-            "ln_mean": round(ln_mu, 3) if ln_mu is not None else None,
+            "ln_median": round(ln_med, 3) if ln_med is not None else None,
             "ln_sd": round(ln_sd, 3) if ln_sd is not None else None,
             "cv_pct": cv_pct,
             "swc_lo_ms": swc_lo_ms,
@@ -255,7 +306,7 @@ def build_algorithm_audit(
     wk_range = wk_zones.get("range") if isinstance(wk_zones, dict) and isinstance(wk_zones.get("range"), list) else []
     watch_hrmax_cfg = int(wk_range[-1]) if wk_range else 199
     hrmax_obs = max([int(a["hr_max"]) for a in activities if a.get("hr_max")] or [190])
-    outdoor_runs_n = sum(1 for a in activities if a.get("type") == "Run")
+    outdoor_runs_n = sum(1 for a in activities if a.get("cross_type", a.get("type")) == "Run")
 
     act_comparisons: list[dict[str, Any]] = []
     total_real_m = 0.0
@@ -275,7 +326,7 @@ def build_algorithm_audit(
         tr_watch = _banister_trimp_from_stream(times, hrs, float(watch_rhr_cfg), float(watch_hrmax_cfg), 0.64, 1.92)
         bias_pct = round(((tr_watch - tr_real_m) / tr_real_m) * 100.0, 1) if tr_real_m > 0 else None
 
-        pahr = _calc_pahr_decoupling(vels, hrs) if a.get("type") in ("Run", "VirtualRun") else None
+        pahr = _calc_pahr_decoupling(vels, hrs) if a.get("cross_type", a.get("type")) in ("Run", "VirtualRun") else None
         is_strength = a.get("type") == "WeightTraining"
         is_swim = a.get("type") == "Swim"
 

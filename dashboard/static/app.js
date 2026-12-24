@@ -20,6 +20,7 @@ const state = {
   nightShowSpo2: true,
   motionPaused: false,
   toastTimer: null,
+  journalShown: null,      // valores guardados que muestra el Diario; si un campo difiere, es una edición sin guardar
 };
 
 function isMotionPaused() {
@@ -547,22 +548,28 @@ function renderDayNavigator(data) {
 
   // Monitor cardíaco animado al ritmo real medido
   const dev = data.device || {};
-  const bpm = row?.sleep_hr?.mean && state.selectedDay !== data.today
-    ? Math.round(row.sleep_hr.mean)
-    : dev.hr_last || row?.rhr || dev.hr_resting || 60;
+  // Hoy: última lectura del reloj. Días pasados: solo datos de ese día, nunca la lectura actual.
+  const isToday = state.selectedDay === data.today;
+  const sleepBpm = row?.sleep_hr?.mean ? Math.round(row.sleep_hr.mean) : null;
+  const shownBpm = isToday ? dev.hr_last || row?.rhr || dev.hr_resting || null : sleepBpm || row?.rhr || null;
+  const bpm = shownBpm || 60;
   const period = Math.max(0.38, Math.min(1.5, 60 / Math.max(40, bpm)));
   document.documentElement.style.setProperty("--hb-period", `${period.toFixed(2)}s`);
 
   const topHr = document.getElementById("topbar-hr-bpm");
-  if (topHr) topHr.textContent = `${bpm}`;
+  if (topHr) topHr.textContent = `${shownBpm ?? "—"}`;
   const liveHr = document.getElementById("live-hr-bpm");
-  if (liveHr) liveHr.textContent = `${bpm}`;
+  if (liveHr) liveHr.textContent = `${shownBpm ?? "—"}`;
+  const pulseKicker = document.getElementById("pulse-kicker");
+  if (pulseKicker) {
+    pulseKicker.textContent = isToday ? "♥ PULSO · ÚLTIMA LECTURA" : sleepBpm ? "♥ PULSO · MEDIA DORMIDO" : "♥ PULSO · EN REPOSO";
+  }
   const liveCap = document.getElementById("live-hr-caption");
   if (liveCap) {
     liveCap.textContent =
-      state.selectedDay === data.today
+      isToday
         ? `Último reloj · rHR ${row?.rhr ?? dev.hr_resting ?? "—"} bpm`
-        : `Pulso medio sueño ${fmtShortDate(state.selectedDay)} · rHR ${row?.rhr ?? "—"}`;
+        : `${sleepBpm ? "Pulso medio sueño" : "Sin pulso nocturno"} ${fmtShortDate(state.selectedDay)} · rHR ${row?.rhr ?? "—"}`;
   }
 }
 
@@ -725,7 +732,7 @@ function renderKpis(data) {
       : `Media 7d: ${fmtMin(r7.sleep_avg_min)}`;
   }
 
-  // Pilar 3: Pulso Vivo ECG + HRV + Pasos/Batería
+  // Pilar 3: Pulso (última lectura óptica) + HRV + Pasos/Batería
   const pHrvBadge = document.getElementById("p-hrv-badge");
   const pStepsMini = document.getElementById("p-steps-mini");
   const hrvPendingToday = row.date === data.today && data.sync_status?.today_hrv_pending;
@@ -749,7 +756,7 @@ function renderKpis(data) {
 
   // Pilar 4: Actividad del día seleccionado (prioriza las sesiones reales de ese día; fallback al último trote)
   const rf = data.cross_analysis?.running_focus;
-  const dayActs = (data.activities || []).filter((a) => a.date === row.date);
+  const dayActs = (data.activities || []).filter((a) => a.date === row.date && !a.artifact);
   const dayEnergy = data.energy_and_load?.by_day?.[row.date] || null;
   const tKicker = document.getElementById("p-trote-kicker");
   const tHead = document.getElementById("p-trote-headline");
@@ -1035,7 +1042,7 @@ function renderAlgorithmComparisonChart(algo, data) {
   if (algo.id === "autonomic") {
     const tl = algo.stats?.timeline || [];
     if (tl.length < 2) {
-      emptyChart(box, "Se necesitan al menos 2 noches con HRV para graficar la banda SWC.");
+      emptyChart(box, "Se necesitan al menos 2 noches con HRV para graficar tu rango.");
       return;
     }
     const W = 780;
@@ -1054,7 +1061,7 @@ function renderAlgorithmComparisonChart(algo, data) {
       viewBox: `0 0 ${W} ${H}`,
       class: "chart-svg",
       role: "img",
-      "aria-label": "HRV rMSSD frente a banda SWC de Plews y Buchheit",
+      "aria-label": "HRV por noche y media de 7 días frente a tu rango",
     });
 
     // Banda SWC sombreada
@@ -1071,7 +1078,7 @@ function renderAlgorithmComparisonChart(algo, data) {
           opacity: "0.14",
         }),
         svgEl("text", { x: W - m.r - 4, y: yTop + 12, "text-anchor": "end", class: "chart-axis-text" }, [
-          document.createTextNode(`Banda SWC provisional (${algo.stats.swc_lo_ms}–${algo.stats.swc_hi_ms} ms)`),
+          document.createTextNode(`Rango de tu media de 7 días (${algo.stats.swc_lo_ms}–${algo.stats.swc_hi_ms} ms)`),
         ])
       );
     }
@@ -1095,15 +1102,32 @@ function renderAlgorithmComparisonChart(algo, data) {
     });
     svg.append(path);
     animateSvgPath(path, 650);
+    // La banda se compara con esta linea (media de 7 dias), no con cada noche.
+    const zoneColor = { below_swc: "var(--coral)", above_swc: "var(--emerald)" };
+    const trend = tl
+      .map((r, i) => ({ x: xAt(i), ms: r.trend_ms, color: zoneColor[r.zone] || "var(--amber)" }))
+      .filter((c) => Number.isFinite(c.ms))
+      .map((c) => ({ ...c, y: yAt(c.ms) }));
+    if (trend.length > 1) {
+      svg.append(
+        svgEl("path", {
+          d: smoothPath(trend),
+          fill: "none",
+          stroke: "var(--amber)",
+          "stroke-width": "2",
+          "stroke-dasharray": "6 4",
+        }),
+        ...trend.map((c) => svgEl("circle", { cx: c.x, cy: c.y, r: 3.5, fill: c.color }))
+      );
+    }
 
     tl.forEach((r, i) => {
-      const col = r.zone === "below_swc" ? "var(--coral)" : r.zone === "above_swc" ? "var(--emerald)" : "var(--cyan)";
-      const c = svgEl("circle", { cx: xAt(i), cy: yAt(r.hrv_ms), r: 5.5, fill: col, class: "svg-dot-anim" });
+      const c = svgEl("circle", { cx: xAt(i), cy: yAt(r.hrv_ms), r: 5.5, fill: "var(--cyan)", class: "svg-dot-anim" });
       bindHoverTooltip(
         c,
         () =>
-          `${r.date}\nHRV rMSSD: ${r.hrv_ms} ms (ln ${r.ln_rmssd})\nZona SWC: ${
-            r.zone === "below_swc" ? "Bajo SWC (fatiga/estrés)" : r.zone === "above_swc" ? "Sobre SWC (alto tono vagal)" : "Dentro de banda normal"
+          `${r.date}\nHRV rMSSD: ${r.hrv_ms} ms (ln ${r.ln_rmssd})\nMedia de 7 días: ${r.trend_ms ?? "—"} ms · ${
+            { below_swc: "bajo tu rango", above_swc: "sobre tu rango", in_swc: "en tu rango" }[r.zone] || "aún sin rango propio"
           }\nrHR: ${r.rhr ?? "—"} bpm · ln/RR_s: ${r.ln_over_rr ?? "—"}`
       );
       svg.append(
@@ -1250,7 +1274,7 @@ function renderAlgorithmComparisonChart(algo, data) {
       r,
       () =>
         `${d.date}\nHoras válidas de estrés: ${vh}/24 h${vh < 16 ? " (día parcial — sesgo MNAR)" : " (completo)"}\nEstrés*: ${d.stress_avg ?? "—"}\nHR 1:1 BioSync: ${
-          d.hr_aligned === true ? "Alineado 1:1" : d.hr_aligned === false ? `Desfasado (−${d.hr_missing_min}m)` : "Sin BioSync"
+          d.hr_aligned === true ? "Alineado 1:1" : d.hr_aligned === false ? hrTimeLabel(false, d.hr_time_error_min) : "Sin BioSync"
         }`
     );
     svg.append(
@@ -1284,20 +1308,25 @@ function renderExecutiveVerdict(data) {
   const activeAction = dayEval?.action_text || (v.cards || [])[0]?.text || "";
   const activeFormula = dayEval?.formula_note || v.formula_note || "";
 
-  const score = Math.max(0, Math.min(100, Number(dayEval ? dayEval.readiness_score : v.readiness_score) || 0));
+  // Sin historial o sin datos no hay puntaje: se muestra "—", nunca un 0 %.
+  const rawScore = dayEval ? dayEval.readiness_score : v.readiness_score;
+  const hasScore = typeof rawScore === "number";
+  const score = hasScore ? Math.max(0, Math.min(100, rawScore)) : 0;
   const strokeColor =
     activeLevel === "ok"
       ? "var(--emerald)"
       : activeLevel === "warn"
       ? "var(--amber)"
-      : "var(--coral)";
+      : activeLevel === "alert"
+      ? "var(--coral)"
+      : "var(--slate)";
   if (stage) stage.style.setProperty("--verdict-glow", strokeColor);
 
   const r = 68;
   const circ = 2 * Math.PI * r;
   const targetOffset = circ * (1 - score / 100);
   const prevScore = typeof state.lastVerdictScore === "number" ? state.lastVerdictScore : 0;
-  const startOffset = isMotionPaused() ? targetOffset : circ * (1 - prevScore / 100);
+  const startOffset = !hasScore || isMotionPaused() ? targetOffset : circ * (1 - prevScore / 100);
 
   const arc = svgEl("circle", {
     cx: 85,
@@ -1310,8 +1339,11 @@ function renderExecutiveVerdict(data) {
   arc.style.strokeDashoffset = `${startOffset.toFixed(1)}`;
 
   const statusTag =
-    activeLevel === "ok" ? "ÓPTIMO" : activeLevel === "warn" ? "FATIGA ACTIVA" : "RECUPERACIÓN";
-  const scoreTextNode = document.createTextNode(`${isMotionPaused() ? score : prevScore}%`);
+    dayEval?.status_tag ||
+    v.status_tag ||
+    "SIN VEREDICTO";
+  const animate = hasScore && !isMotionPaused();
+  const scoreTextNode = document.createTextNode(hasScore ? `${animate ? prevScore : score}%` : "—");
 
   const svg = svgEl(
     "svg",
@@ -1319,7 +1351,7 @@ function renderExecutiveVerdict(data) {
       viewBox: "0 0 170 170",
       class: "gauge-svg",
       role: "img",
-      "aria-label": `Índice compuesto local (${activeDate || "hoy"}): ${score} por ciento`,
+      "aria-label": `Índice de entreno (${activeDate || "hoy"}): ${hasScore ? `${score} por ciento` : "sin veredicto"}`,
     },
     [
       svgEl("circle", { cx: 85, cy: 85, r, class: "gauge-track" }),
@@ -1331,7 +1363,7 @@ function renderExecutiveVerdict(data) {
     ]
   );
   gaugeBox.replaceChildren(svg);
-  if (!isMotionPaused()) {
+  if (animate) {
     const t0 = performance.now();
     const dur = 480;
     requestAnimationFrame(() => {
@@ -1350,7 +1382,7 @@ function renderExecutiveVerdict(data) {
   const sb = statusBadgeInfo(activeLevel);
   if (stBadge) {
     stBadge.textContent = activeDate ? `${sb.label} · ${fmtShortDate(activeDate)}` : sb.label;
-    stBadge.className = `obs-chip ${activeLevel === "ok" ? "obs-chip-ok" : activeLevel === "warn" ? "obs-chip-warn" : "obs-chip-alert"}`;
+    stBadge.className = `obs-chip ${activeLevel === "ok" ? "obs-chip-ok" : activeLevel === "warn" ? "obs-chip-warn" : activeLevel === "alert" ? "obs-chip-alert" : "obs-chip-muted"}`;
   }
   const provBadge = document.getElementById("verdict-provisional-badge");
   if (provBadge) {
@@ -1366,6 +1398,40 @@ function renderExecutiveVerdict(data) {
   if (stLabel) stLabel.textContent = activeLabel || "";
   if (shortLine) shortLine.textContent = activeAction;
   if (noteEl) noteEl.textContent = activeFormula;
+
+  // Cómo dormiste: mensaje aparte, no cambia el índice de entreno.
+  const sleepBox = document.getElementById("sleep-verdict");
+  const sleep = dayEval?.sleep || v.sleep;
+  if (sleepBox) {
+    sleepBox.hidden = !sleep;
+    if (sleep) {
+      sleepBox.dataset.level = sleep.level;
+      document.getElementById("sleep-verdict-label").textContent = sleep.label;
+      document.getElementById("sleep-verdict-text").textContent = sleep.text;
+    }
+  }
+
+  // Síntomas del diario: con alguno activo el índice no se aplica y nunca sale verde.
+  const symBox = document.getElementById("symptom-verdict");
+  if (symBox) {
+    symBox.hidden = !data.symptom_options;
+    const sym = dayEval?.symptoms || null;
+    const cleared = Array.isArray((data.journal || {})[dayKey]?.symptoms);
+    symBox.dataset.level = sym ? activeLevel : cleared ? "ok" : "info";
+    document.getElementById("symptom-verdict-label").textContent = sym
+      ? sym.labels.join(" · ")
+      : cleared
+      ? "Sin síntomas"
+      : "Sin síntomas registrados";
+    document.getElementById("symptom-verdict-text").textContent = sym
+      ? sym.carried
+        ? `Activo desde el ${fmtShortDate(sym.since)}. Márcalo en el Diario cuando ya no tengas ninguno.`
+        : "Registrado en el Diario de este día."
+      : cleared
+      ? "Lo marcaste en el Diario de este día."
+      : "El reloj no sabe si estás enfermo. Si te sientes mal, regístralo antes de guiarte por el índice.";
+    document.getElementById("btn-open-symptoms").textContent = sym ? "Actualizar síntomas" : "Registrar síntomas";
+  }
 
   // Radiografía interactiva del día seleccionado (6 métricas con qué significa, por qué y recomendación)
   const insightsGrid = document.getElementById("day-insights-grid");
@@ -1424,19 +1490,20 @@ function renderExecutiveVerdict(data) {
   const timingBox = document.getElementById("cross-timing-alerts");
   if (timingBox) {
     const items = [];
-    for (const la of v.late_exercise_alerts || []) {
+    // Solo los avisos del día seleccionado; al elegir otra fecha aparecen los suyos.
+    for (const la of dayEval?.late_exercise_alerts || []) {
       items.push(
         el("div", { class: "obs-timing-card" }, [
           el("div", { class: "obs-timing-head" }, [
             el("strong", { text: `Regla <4 h (${la.study_ref}) · Brecha ${la.gap_label}` }),
-            el("span", { class: "obs-chip obs-chip-warn", text: `${la.date} fin ${la.act_end_hhmm} → sueño ${la.sleep_start_hhmm}` }),
+            el("span", { class: "obs-chip obs-chip-warn", text: `${fmtShortDate(la.date)} fin ${la.act_end_hhmm} → sueño ${la.sleep_start_hhmm}` }),
           ]),
           el("p", { text: `[medido] ${la.measured_impact}.` }),
           el("p", { text: `[límite] ${la.study_bias}` }),
         ])
       );
     }
-    for (const ca of v.caffeine_alerts || []) {
+    for (const ca of dayEval?.caffeine_alerts || []) {
       if (ca.level === "ok") continue;
       const chipLabel =
         ca.badge_label ||
@@ -1561,6 +1628,26 @@ function renderSourcesFeedback(data) {
   grid.replaceChildren(watchCard, ivCard);
 }
 
+// El registro rápido reenvía todo lo que muestra. Un preentreno escrito a mano en el Diario se muestra
+// tal cual, como una opción más: si se cambia por la opción más parecida, guardar aquí lo borra.
+function showQuickPreworkout(select, saved) {
+  select.querySelector("option[data-custom]")?.remove();
+  if (![...select.options].some((o) => o.value === saved)) {
+    select.append(el("option", { value: saved, text: saved, "data-custom": "" }));
+  }
+  select.value = saved;
+}
+
+function syncQuickForm(entry, creatineByDefault) {
+  const form = document.getElementById("quick-day-form");
+  if (!form || form.contains(document.activeElement)) return;
+  showQuickPreworkout(form.elements.pre_preset, entry?.preworkout || "");
+  form.elements.preworkout_time.value = entry?.preworkout_time || "";
+  form.elements.rpe.value = entry?.rpe ?? "";
+  form.elements.creatine_taken.checked =
+    typeof entry?.creatine_taken === "boolean" ? entry.creatine_taken : creatineByDefault;
+}
+
 function renderEnergyAndLoad(data) {
   const block = data.energy_and_load;
   if (!block) return;
@@ -1590,6 +1677,7 @@ function renderEnergyAndLoad(data) {
 
   const caveatEl = document.getElementById("tdee-caveat-text");
   if (caveatEl && block.caveat) caveatEl.textContent = block.caveat;
+  syncQuickForm((data.journal || {})[dayKey] || null, (prof.creatine_daily_g || 0) >= 3);
   if (!d) return;
 
   // 1) Perilla semicircular animada de Carga EWMA 7d/28d (Williams 2017) + sRPE
@@ -1631,33 +1719,6 @@ function renderEnergyAndLoad(data) {
   const dialPlain = document.getElementById("dial-plain-note");
   if (dialPlain) dialPlain.textContent = d.strain_plain_explanation || "";
 
-  // Sincronizar strip rápido diario con la entrada actual del journal
-  const qForm = document.getElementById("quick-day-form");
-  if (qForm && !qForm.contains(document.activeElement)) {
-    const jEntry = (data.journal || {})[d.date] || null;
-    const preVal = jEntry?.preworkout || "";
-    const preSel = qForm.elements.pre_preset;
-    if (preSel) {
-      const optMatch = [...preSel.options].find((o) => o.value === preVal);
-      if (optMatch) {
-        preSel.value = preVal;
-      } else if (/psyc[ho]*t[hi]*c|saw/i.test(preVal)) {
-        preSel.value = /1\/2|½|medio/i.test(preVal)
-          ? "Psychotic SAW (½ scoop)"
-          : "Psychotic SAW (1 scoop: 350-390mg cafeína + TeaCrine + yohimbina)";
-      } else if (/caf[eé]|tinto|espresso/i.test(preVal)) {
-        preSel.value = "Café (~107 mg)";
-      } else {
-        preSel.value = "";
-      }
-    }
-    if (qForm.elements.preworkout_time) qForm.elements.preworkout_time.value = jEntry?.preworkout_time || "";
-    if (qForm.elements.rpe) qForm.elements.rpe.value = jEntry?.rpe ?? "";
-    if (qForm.elements.creatine_taken) {
-      qForm.elements.creatine_taken.checked =
-        typeof jEntry?.creatine_taken === "boolean" ? jEntry.creatine_taken : (prof.creatine_daily_g || 0) >= 3;
-    }
-  }
   if (dialChip) {
     dialChip.textContent = d.strain_zone || "—";
     dialChip.className = `obs-chip ${
@@ -1852,7 +1913,9 @@ function initQuickDayForm() {
     const preVal = form.elements.pre_preset.value.trim();
     const timeVal = form.elements.preworkout_time.value.trim();
     const rpeRaw = form.elements.rpe.value;
-    if (preVal && !timeVal) {
+    // Lo que el Diario ya guardó sin hora se respeta: no debe impedir guardar el RPE.
+    const savedWithoutTime = preVal === prev.preworkout && !prev.preworkout_time;
+    if (preVal && !timeVal && !savedWithoutTime) {
       showToast("Indica la hora de toma del estimulante para cruzarla con tu sueño.", 4500);
       form.elements.preworkout_time.focus();
       return;
@@ -2070,12 +2133,12 @@ function renderWorkoutsCross(data) {
     rfBadge.textContent = "Sin trote";
     rfBadge.className = "obs-chip obs-chip-muted";
     rfBody.replaceChildren(
-      el("div", { class: "chart-empty", text: "Aún no hay sesiones Run o VirtualRun en la ventana cargada." })
+      el("div", { class: "chart-empty", text: "Aún no hay trotes en la ventana cargada (las caminatas en banda no cuentan)." })
     );
   } else {
     const rhrBad = rf.next_night && rf.next_night.rhr_delta !== null && rf.next_night.rhr_delta >= 3;
     const lateAl = rf.late_exercise_alert;
-    rfBadge.textContent = lateAl ? `Regla <4 h (${lateAl.gap_label})` : rhrBad ? "Fatiga aguda" : "Respuesta controlada";
+    rfBadge.textContent = lateAl ? `Regla <4 h (${lateAl.gap_label})` : rhrBad ? "rHR alta al día siguiente" : "Respuesta controlada";
     rfBadge.className = `obs-chip ${lateAl || rhrBad ? "obs-chip-warn" : "obs-chip-ok"}`;
     rfSub.textContent = `${rf.date} ${rf.time_hhmm || ""} · ${rf.name} (${rf.label_es})`;
 
@@ -2157,7 +2220,7 @@ function renderWorkoutsCross(data) {
           : "Sin noche posterior en ventana.";
 
       const openType = () => {
-        const match = (data.activities || []).find((a) => a.type === wt.type);
+        const match = (data.activities || []).find((a) => a.cross_type === wt.type && !a.artifact);
         if (match) selectActivity(match.id);
       };
 
@@ -2184,7 +2247,7 @@ function renderWorkoutsCross(data) {
                 class: "obs-muted",
                 text: `${wt.sessions} ses. · ${fmtSec(wt.total_duration_s)}${
                   wt.total_distance_m >= 50 ? ` · ${(wt.total_distance_m / 1000).toFixed(2)} km` : ""
-                }`,
+                }${wt.excluded_sessions ? ` · ${wt.excluded_sessions} no ${wt.excluded_sessions > 1 ? "cuentan" : "cuenta"}` : ""}`,
               }),
             ]),
             el("span", { class: `obs-chip ${badgeCls}`, text: badgeText }),
@@ -2216,7 +2279,7 @@ function renderWorkoutsCross(data) {
 
 function statusBadgeInfo(level) {
   if (level === "good" || level === "ok") return { label: "Recuperación estable", cls: "badge-ok" };
-  if (level === "caution" || level === "warn") return { label: "Precaución / fatiga aguda", cls: "badge-warn" };
+  if (level === "caution" || level === "warn") return { label: "Precaución", cls: "badge-warn" };
   if (level === "alert") return { label: "Atención", cls: "badge-alert" };
   return { label: "En observación", cls: "badge-info" };
 }
@@ -2284,6 +2347,18 @@ function renderContrastSection(data) {
 
 // -------------------- Vista Nocturna Multimodal (Fases + Pulso + SpO2 + Respiración) --------------------
 
+// La auditoria guardada describe una sola noche, la del dia en que se hizo. En las demas se resumen sus propios datos.
+function nightText(night, audit) {
+  if (audit?.sleep_interpretation && String(audit.audited_at || "").slice(0, 10) === night.date) {
+    return audit.sleep_interpretation;
+  }
+  const shr = night.sleep_hr;
+  const sp = night.spo2_sleep;
+  return `Noche ${night.date}: ${fmtMin(night.net_min)} netos (${night.start_hhmm}–${night.end_hhmm}), eficiencia ${night.efficiency_pct} %, rHR ${night.rhr ?? "—"} bpm${
+    shr ? `, pulso nocturno medio ${shr.reliable_alignment ? "" : "≈"}${shr.mean} bpm` : ""
+  }${night.hrv_rmssd ? `, HRV ${night.hrv_rmssd} ms` : ""}${sp ? `, SpO₂ ${sp.min}–${sp.max} %` : ""}.`;
+}
+
 function renderSleepDeepSection(data) {
   const diag = data.sleep_diagnostics || {};
   const byDay = diag.by_day || {};
@@ -2300,7 +2375,6 @@ function renderSleepDeepSection(data) {
   const night = byDay[selDay];
   const row = getSelectedDayRow();
   const bioDays = Object.keys(byDay).sort();
-  const latestBioDay = bioDays[bioDays.length - 1];
   const bioDaysHint = bioDays.length ? bioDays.map(fmtShortDate).join(", ") : "ninguna sincronizada aún";
 
   if (respEl) {
@@ -2344,8 +2418,8 @@ function renderSleepDeepSection(data) {
     el("span", { class: "badge badge-ok", text: `Eficiencia ${night.efficiency_pct} %` }),
     shr
       ? el("span", {
-          class: night.hr_aligned ? "badge badge-ok" : "badge badge-warn",
-          text: `Pulso noche ${shr.mean} bpm (${shr.min}–${shr.max})`,
+          class: shr.reliable_alignment ? "badge badge-ok" : "badge badge-warn",
+          text: `Pulso dormido ${shr.reliable_alignment ? "" : "≈"}${shr.mean} bpm (${shr.min}–${shr.max})`,
         })
       : null,
     sp
@@ -2357,13 +2431,7 @@ function renderSleepDeepSection(data) {
     night.score ? el("span", { class: "badge badge-info", text: `Pts ${night.score}*` }) : null
   );
 
-  if (selDay === latestBioDay && data.agent_audit?.sleep_interpretation) {
-    interpEl.textContent = data.agent_audit.sleep_interpretation;
-  } else {
-    interpEl.textContent = `Noche ${night.date}: ${fmtMin(night.net_min)} netos (${night.start_hhmm}–${night.end_hhmm}), eficiencia ${night.efficiency_pct} %, rHR ${night.rhr ?? "—"} bpm${
-      shr ? `, pulso nocturno medio ${shr.mean} bpm` : ""
-    }${night.hrv_rmssd ? `, HRV ${night.hrv_rmssd} ms` : ""}${sp ? `, SpO₂ ${sp.min}–${sp.max} %` : ""}.`;
-  }
+  interpEl.textContent = nightText(night, data.agent_audit);
 
   // ---- Gráfica Multimodal Unificada SVG (Fases + Pulso nocturno + SpO2 nocturno) ----
   const stages = night.raw_stages || [];
@@ -2686,6 +2754,12 @@ function renderSleepDeepSection(data) {
 
 // -------------------- Curva de Pulso del Día (animada + scrubber en vivo) --------------------
 
+function hrTimeLabel(aligned, errorMin) {
+  if (aligned) return "Alineado 1:1";
+  if (errorMin === null || errorMin === undefined) return "Hora desconocida";
+  return errorMin <= 5 ? "Hora corregida" : `Hora aproximada (±${errorMin} min)`;
+}
+
 function renderDayHrChart(data) {
   const box = document.getElementById("chart-day-hr");
   const note = document.getElementById("chart-day-hr-note");
@@ -2711,7 +2785,9 @@ function renderDayHrChart(data) {
   const sl = dayObj.sleep;
   const pts = hr.binned_5m;
 
-  alignBadge.textContent = hr.aligned ? "Alineado 1:1" : `Desfasado −${hr.missing_min ?? "?"}m`;
+  alignBadge.textContent = hrTimeLabel(hr.aligned, hr.time_error_min);
+  // El reloj omite minutos sin avisar: si la hora no se pudo fijar, se marca como aproximada.
+  const approx = hr.aligned || (hr.time_error_min !== null && hr.time_error_min <= 5) ? "" : "≈";
   alignBadge.className = `badge ${hr.aligned ? "badge-ok" : "badge-warn"}`;
   const defaultReadout = `${state.selectedDay} · Desliza el puntero para leer cualquier bloque de 5 min`;
   readout.textContent = defaultReadout;
@@ -2786,7 +2862,7 @@ function renderDayHrChart(data) {
   for (let h = 0; h * 60 <= maxIdx; h += 3) {
     svg.append(
       svgEl("text", { x: xAt(h * 60), y: H - 8, "text-anchor": "middle", class: "chart-axis-text" }, [
-        document.createTextNode(hr.aligned ? `${String(h).padStart(2, "0")}:00` : `+${h}h`),
+        document.createTextNode(`${approx}${String(h).padStart(2, "0")}:00`),
       ])
     );
   }
@@ -2799,7 +2875,7 @@ function renderDayHrChart(data) {
     (p) => yAt(p.mean),
     "var(--coral)",
     (p, cx, cy) => {
-      const tLbl = hr.aligned ? fmtMinOfDay(p.min_idx) : `índice ${p.min_idx}`;
+      const tLbl = `${approx}${fmtMinOfDay(p.min_idx)}`;
       const inSleep =
         sl && sl.start_rel_min !== null && p.min_idx >= sl.start_rel_min && p.min_idx <= sl.end_rel_min ? " · Sueño" : "";
       readout.textContent = `${state.selectedDay} · ${tLbl}${inSleep} → ${p.mean} bpm (mín ${p.min} / máx ${p.max})`;
@@ -2812,7 +2888,7 @@ function renderDayHrChart(data) {
 
   box.replaceChildren(svg);
   const slHr = hr.sleep_hr
-    ? `Sueño: media ${hr.sleep_hr.mean} bpm (mín ${hr.sleep_hr.min}, máx ${hr.sleep_hr.max})`
+    ? `Dormido: media ${hr.sleep_hr.reliable_alignment ? "" : "≈"}${hr.sleep_hr.mean} bpm (mín ${hr.sleep_hr.min}, máx ${hr.sleep_hr.max})`
     : "";
   note.textContent = `${hr.len}/${hr.expected_min ?? "?"} min registrados${slHr ? ` · ${slHr}` : ""}`;
 }
@@ -3288,6 +3364,18 @@ function getAlgoActivityMap() {
   return map;
 }
 
+const ARTIFACT_LABELS = {
+  sleep_overlap_phantom: "grabada mientras dormías",
+  walk_paused_artifact: "quedó grabando en pausa",
+  accidental_start: "inicio accidental",
+};
+
+function activityTypeLabel(act) {
+  if (act.cross_type === "VirtualWalk") return "caminata en banda";
+  if (act.walk_like) return "caminata";
+  return "";
+}
+
 function renderWorkoutsSection(data) {
   const tbody = document.getElementById("workouts-tbody");
   const sel = document.getElementById("activity-select");
@@ -3335,13 +3423,16 @@ function renderWorkoutsSection(data) {
         "aria-pressed": selected ? "true" : "false",
         onclick: () => selectActivity(a.id),
       });
+      const note = a.artifact
+        ? `No cuenta: ${ARTIFACT_LABELS[a.artifact] || "grabación inválida"}`
+        : activityTypeLabel(a);
       return el("tr", { class: selected ? "is-selected" : null }, [
         el("th", { scope: "row", text: `${fmtShortDate(a.date)} ${a.time_hhmm}` }),
-        el("td", {}, [btn]),
+        el("td", {}, [el("div", {}, [btn, note ? el("span", { class: "obs-muted act-note", text: note }) : null])]),
         el("td", { text: fmtSec(a.duration_s) }),
         el("td", { text: a.distance_m >= 50 ? `${(a.distance_m / 1000).toFixed(2)} km` : "—" }),
         el("td", { text: `${a.hr_avg ?? "—"} / ${a.hr_max ?? "—"}` }),
-        el("td", { text: `${trimpVal}` }),
+        el("td", { text: a.artifact ? "—" : `${trimpVal}` }),
       ]);
     })
   );
@@ -3373,18 +3464,21 @@ function renderActivityInspector(act) {
   }
 
   const cmp = getAlgoActivityMap().get(act.id);
-  title.textContent = `${act.name} (${act.type})`;
+  const listed = (state.overview?.activities || []).find((a) => a.id === act.id) || act;
+  title.textContent = `${act.name} (${activityTypeLabel(listed) || act.type})`;
   const defaultSub = `${act.start_local.replace("T", " ")} · ${fmtSec(act.duration_s)}${
     act.distance_m >= 50 ? ` · ${(act.distance_m / 1000).toFixed(2)} km (${fmtPace(act.pace_s_km)})` : ""
   }`;
-  sub.textContent = defaultSub;
+  sub.textContent = listed.artifact
+    ? `${defaultSub} · No cuenta: ${ARTIFACT_LABELS[listed.artifact] || "grabación inválida"}`
+    : defaultSub;
 
   const driftTxt = act.drift
     ? `${act.drift.first_half_hr} → ${act.drift.second_half_hr} bpm (${act.drift.delta_hr >= 0 ? "+" : ""}${act.drift.delta_hr})`
     : "—";
   const banVal = cmp ? (state.banisterCoef === "f" ? cmp.banister_real_f : cmp.banister_real_m) : null;
 
-  metrics.replaceChildren(
+  const metricNodes = [
     el("span", {}, [el("strong", { text: "FC med/máx: " }), `${act.hr_avg ?? "—"} / ${act.hr_max ?? "—"} bpm`]),
     el("span", {}, [el("strong", { text: "Deriva: " }), driftTxt]),
     banVal !== null
@@ -3401,8 +3495,10 @@ function renderActivityInspector(act) {
             : "N/A (<15 min)",
         ])
       : null,
-    el("span", {}, [el("strong", { text: "Calorías: " }), `${act.calories ?? "—"} kcal`])
-  );
+    el("span", {}, [el("strong", { text: "Calorías: " }), `${act.calories ?? "—"} kcal`]),
+  ];
+  // replaceChildren(null) escribe el texto "null"; se quitan los bloques que no aplican.
+  metrics.replaceChildren(...metricNodes.filter(Boolean));
 
   const pts = (act.points || []).filter((p) => p.hr !== null);
   if (pts.length < 2) {
@@ -3577,20 +3673,80 @@ function renderJournalCurve(data) {
   box.replaceChildren(svg);
 }
 
+// Las opciones llegan del servidor. Si no las envía, el campo sigue oculto y no se manda nada que se pierda.
+function ensureSymptomFields(data) {
+  const field = document.getElementById("j-symptoms");
+  const box = document.getElementById("j-symptoms-options");
+  if (!field || !box || !data.symptom_options || box.childElementCount) return;
+  const option = (value, label, cls) =>
+    el("label", { class: cls || null }, [el("input", { type: "checkbox", name: "symptom", value }), el("span", { text: label })]);
+  box.replaceChildren(
+    ...data.symptom_options.map((o) => option(o.key, o.label)),
+    option("none", "No tengo síntomas", "symptom-none")
+  );
+  // "No tengo síntomas" y cualquier síntoma se excluyen.
+  box.addEventListener("change", (ev) => {
+    if (!ev.target.checked) return;
+    const isNone = ev.target.value === "none";
+    box.querySelectorAll("input").forEach((i) => {
+      if (i !== ev.target && (isNone || i.value === "none")) i.checked = false;
+    });
+  });
+  field.hidden = false;
+  populateSymptoms(document.getElementById("journal-form").elements.date.value || state.selectedDay);
+}
+
+function populateSymptoms(dateStr) {
+  const saved = state.overview?.journal?.[dateStr]?.symptoms;
+  document.querySelectorAll("#j-symptoms-options input").forEach((i) => {
+    i.checked = Array.isArray(saved) && (i.value === "none" ? saved.length === 0 : saved.includes(i.value));
+  });
+  if (state.journalShown) state.journalShown.symptoms = JSON.stringify(readSymptoms());
+}
+
+// null: sin respuesta (lo activo sigue activo). []: ya no hay síntomas.
+function readSymptoms() {
+  const picked = [...document.querySelectorAll("#j-symptoms-options input:checked")].map((i) => i.value);
+  if (!picked.length) return null;
+  return picked.filter((v) => v !== "none");
+}
+
+const JOURNAL_FIELDS = [
+  "preworkout", "preworkout_time", "morning_feel", "rpe", "kcal_intake", "protein_g", "water_l", "last_meal_time", "notes",
+];
+
+function readJournalForm(form) {
+  const values = Object.fromEntries(JOURNAL_FIELDS.map((k) => [k, form.elements[k].value]));
+  return { ...values, symptoms: JSON.stringify(readSymptoms()) };
+}
+
+// Trae lo guardado desde otro formulario o pestaña, sin tocar los campos que se estén editando.
+// Sin esto, guardar el Diario pisaría con valores viejos lo que cambió el registro rápido.
+function syncJournalForm() {
+  const form = document.getElementById("journal-form");
+  const shown = state.journalShown;
+  if (!form || !shown) return;
+  const dateStr = form.elements.date.value;
+  const entry = state.overview?.journal?.[dateStr];
+  const current = readJournalForm(form);
+  JOURNAL_FIELDS.forEach((k) => {
+    if (current[k] !== shown[k]) return;
+    form.elements[k].value = entry?.[k] ?? "";
+    shown[k] = form.elements[k].value;
+  });
+  if (current.symptoms === shown.symptoms) populateSymptoms(dateStr);
+}
+
 function populateJournalForm(dateStr) {
   const form = document.getElementById("journal-form");
   if (!form) return;
   const entry = state.overview?.journal?.[dateStr] || null;
   form.elements.date.value = dateStr;
-  form.elements.preworkout.value = entry?.preworkout || "";
-  form.elements.preworkout_time.value = entry?.preworkout_time || "";
-  form.elements.morning_feel.value = entry?.morning_feel ?? "";
-  form.elements.rpe.value = entry?.rpe ?? "";
-  if (form.elements.kcal_intake) form.elements.kcal_intake.value = entry?.kcal_intake ?? "";
-  if (form.elements.protein_g) form.elements.protein_g.value = entry?.protein_g ?? "";
-  if (form.elements.water_l) form.elements.water_l.value = entry?.water_l ?? "";
-  if (form.elements.last_meal_time) form.elements.last_meal_time.value = entry?.last_meal_time || "";
-  form.elements.notes.value = entry?.notes || "";
+  JOURNAL_FIELDS.forEach((k) => {
+    form.elements[k].value = entry?.[k] ?? "";
+  });
+  populateSymptoms(dateStr);
+  state.journalShown = readJournalForm(form);
   const st = document.getElementById("journal-status");
   if (st) {
     st.textContent = entry ? `Registro cargado (${dateStr})` : "";
@@ -3603,6 +3759,11 @@ function initJournalForm() {
   const statusEl = document.getElementById("journal-status");
   const saveBtn = document.getElementById("btn-save-journal");
   initAccessibleFormValidation(form);
+  document.getElementById("btn-open-symptoms")?.addEventListener("click", () => {
+    activateMainTab("main-panel-audit");
+    document.getElementById("j-symptoms").scrollIntoView({ block: "center" });
+    document.querySelector("#j-symptoms-options input")?.focus({ preventScroll: true });
+  });
 
   form.elements.date.addEventListener("change", () => {
     if (form.elements.date.value) setSelectedDay(form.elements.date.value);
@@ -3633,6 +3794,8 @@ function initJournalForm() {
       creatine_taken: prevEntry.creatine_taken ?? null,
       notes: form.elements.notes.value.trim(),
     };
+    if (state.overview?.symptom_options) payload.symptoms = readSymptoms();
+    const sent = readJournalForm(form);
 
     try {
       const resp = await fetch("/api/journal", {
@@ -3642,6 +3805,7 @@ function initJournalForm() {
       });
       const res = await resp.json();
       if (!resp.ok || !res.ok) throw new Error(res.error || `HTTP ${resp.status}`);
+      state.journalShown = sent;
       statusEl.textContent = `Guardado (${res.date})`;
       showToast(`Diario actualizado para ${res.date}.`);
       await loadOverview(false);
@@ -3765,6 +3929,8 @@ async function loadOverview(isAutoUpdate = false) {
     renderContrastSection(data);
     renderJournalCurve(data);
     renderDailyTable(data);
+    ensureSymptomFields(data);
+    if (!firstLoad) syncJournalForm();
 
     if (firstLoad) {
       populateJournalForm(state.selectedDay || data.today);
@@ -3816,7 +3982,7 @@ function initLiveEvents() {
 function initControls() {
   // Accesos rápidos del Hero Performance Obsidian
   document.getElementById("btn-jump-trote")?.addEventListener("click", () => {
-    const dayActs = (state.overview?.activities || []).filter((a) => a.date === state.selectedDay);
+    const dayActs = (state.overview?.activities || []).filter((a) => a.date === state.selectedDay && !a.artifact);
     const mainDayAct = dayActs.sort((a, b) => (b.duration_s || 0) - (a.duration_s || 0))[0];
     const rf = state.overview?.cross_analysis?.running_focus;
     activateMainTab("main-panel-workouts", false);

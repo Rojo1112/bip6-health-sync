@@ -303,7 +303,7 @@ def _symptom_states(daily_series: list[dict[str, Any]]) -> dict[str, dict[str, A
     return states
 
 
-def _symptom_message(state: dict[str, Any]) -> dict[str, str]:
+def _symptom_message(state: dict[str, Any], day_str: str) -> dict[str, str]:
     """Consejo de un dia con sintomas: nunca da permiso para entrenar normal."""
     groups = {SYMPTOMS[k][1] for k in state["keys"]}
     names = [x[:1].lower() + x[1:] for x in state["labels"]]
@@ -326,7 +326,9 @@ def _symptom_message(state: dict[str, Any]) -> dict[str, str]:
         parts.append(f"Llevas {state['sore_throat_days']} días con dolor de garganta: consulta al médico.")
     if state["carried"]:
         y, m, d = state["since"].split("-")
-        parts.append(f"Sigue activo desde el {d}/{m}: cuando ya no tengas ninguno, márcalo en el Diario.")
+        # El ano solo se muestra si es otro: asi se nota cuando se escribio mal.
+        since = f"{d}/{m}" if day_str.startswith(y) else f"{d}/{m}/{y}"
+        parts.append(f"Sigue activo desde el {since}: cuando ya no tengas ninguno, márcalo en el Diario.")
     return {"level": level, "label": label, "action": " ".join(parts)}
 
 
@@ -335,8 +337,9 @@ def save_journal_entry(data_dir: Path, payload: dict[str, Any]) -> dict[str, Any
     raw_date = str(payload.get("date") or "").strip()
     if not DATE_RE.match(raw_date):
         raise ValueError("invalid_date")
-    # Verificar fecha valida de calendario
-    date.fromisoformat(raw_date)
+    # Una fecha futura es un error al escribirla, y sus sintomas moverian el consejo de Hoy a ese dia.
+    if date.fromisoformat(raw_date) > date.today():
+        raise ValueError("future_date")
 
     def _opt_scale(key: str) -> int | None:
         val = payload.get(key)
@@ -3285,7 +3288,7 @@ def _body_signals(daily_series: list[dict[str, Any]], day_str: str, sick_days: s
     """
     day = next((d for d in daily_series if d["date"] == day_str), {})
     recent_start = _days_before(day_str, HISTORY_WINDOW_DAYS)
-    out: dict[str, Any] = {"recent_days": 0, "strain": None, "hrv_trend_low": False}
+    out: dict[str, Any] = {"strain": None, "hrv_trend_low": False}
     devs: list[float] = []
     for name, key, sign, min_sd, transform in (
         ("rhr", "rhr", 1, RHR_MIN_SD, float),
@@ -3293,7 +3296,6 @@ def _body_signals(daily_series: list[dict[str, Any]], day_str: str, sick_days: s
     ):
         base = personal_base(daily_series, day_str, key, sick_days, min_sd=min_sd, transform=transform)
         recent = sum(1 for d in daily_series if d.get(key) and recent_start <= d["date"] < day_str)
-        out["recent_days"] = max(out["recent_days"], recent)
         usable = base is not None and base[2] >= MIN_HISTORY_DAYS and recent >= MIN_HISTORY_DAYS
         dev = sign * (transform(float(day[key])) - base[0]) / base[1] if usable and day.get(key) else None
         out[name] = {"value": day.get(key), "base": base if usable else None, "recent": recent, "dev": dev}
@@ -3416,8 +3418,10 @@ def _build_executive_verdict(
         day_caf = [ca for ca in caf_alerts if ca.get("date") == day_str or ca.get("night_date") == day_str]
 
         sm = m_row.get("sleep_net_min") if m_row else day_obj.get("sleep_net_min")
-        sig = _body_signals(daily_series, day_str, sick_days) if day_str else {"strain": None, "recent_days": 0}
-        rhr_sig, hrv_sig = (sig.get(k) or {"dev": None, "base": None, "recent": 0} for k in ("rhr", "hrv"))
+        sig = _body_signals(daily_series, day_str, sick_days) if day_str else {"strain": None}
+        rhr_sig, hrv_sig = (
+            sig.get(k) or {"value": None, "dev": None, "base": None, "recent": 0} for k in ("rhr", "hrv")
+        )
         rhr_dev, hrv_dev = rhr_sig["dev"], hrv_sig["dev"]
         rd = m_row.get("rhr_delta") if (m_row and rhr_dev is not None) else None
         rhr_base = m_row.get("rhr_baseline") if m_row else None
@@ -3782,18 +3786,22 @@ def _build_executive_verdict(
         sleep_cap = sm is not None and (
             sm < VERY_SHORT_NIGHT_MIN or (sm < SHORT_NIGHT_MIN and short_nights >= MAX_SHORT_NIGHTS)
         )
+        # Historial de lo que llego hoy: el de la otra senal no sirve para juzgar este dia.
+        arrived = [(n, s) for n, s in (("pulso en reposo", rhr_sig), ("HRV", hrv_sig)) if s["value"]]
+        compared = arrived or [("pulso en reposo", rhr_sig), ("HRV", hrv_sig)]
+        hist_n = max(s["recent"] for _, s in compared)
         if level_d is None:
             # Sin base propia o sin datos del dia no se juzga: mejor callar que inventar un permiso o un freno.
             st_lvl = "info"
-            hist_n = sig["recent_days"]
             if hist_n < MIN_HISTORY_DAYS:
                 st_tag = "SIN HISTORIAL"
                 st_lbl = f"Sin veredicto · {hist_n} de {MIN_HISTORY_DAYS} días"
                 act_txt_d = (
-                    f"Hacen falta {MIN_HISTORY_DAYS} días con pulso en reposo o HRV en los últimos {HISTORY_WINDOW_DAYS} para compararte contigo. "
+                    f"Hacen falta {MIN_HISTORY_DAYS} días con {' o '.join(n for n, _ in compared)} en los últimos {HISTORY_WINDOW_DAYS} para compararte contigo. "
                     "Mientras tanto, guíate por cómo te sientes."
                 )
-            elif rhr_val or hrv_val:
+            elif arrived:
+                # Hay lecturas recientes de sobra: si aun asi no hay base, es porque eran dias con sintomas.
                 st_tag = "SIN HISTORIAL"
                 st_lbl = "Sin veredicto · pocos días sanos"
                 act_txt_d = (
@@ -3864,7 +3872,7 @@ def _build_executive_verdict(
         symptoms = symptom_states.get(day_str or "")
         index_without = final_score
         if symptoms:
-            msg = _symptom_message(symptoms)
+            msg = _symptom_message(symptoms, day_str)
             final_score = None
             st_lvl, st_tag, st_lbl, act_txt_d = msg["level"], "SÍNTOMAS", msg["label"], msg["action"]
             cause_d = "symptoms"
@@ -3886,12 +3894,12 @@ def _build_executive_verdict(
             "late_exercise_alerts": [la for la in late_alerts if day_str in (la.get("date"), la.get("night_date"))],
             "caffeine_alerts": day_caf,
             "formula_note": f"[heurística local no validada] Desviación combinada: cuánto se apartan tu pulso en reposo y tu HRV de tu propia variación (mediana de {BASE_WINDOW_DAYS} días, sin días con síntomas). Suave desde 1,5 (o 2 en una sola señal); descanso desde 2,5 si las dos coinciden. La carga y los estimulantes no restan: explican. El sueño solo impide el verde (tope {MAX_EASY}) con menos de 4 h o con 3 noches de menos de 6 h en 7 días. "
-            + (f"Este día: {sig['strain']:.1f}. ".replace(".", ",", 1) if sig["strain"] is not None else "")
+            + (f"Este día: {round(sig['strain'], 1) + 0.0:.1f}. ".replace(".", ",", 1) if sig["strain"] is not None else "")
             + (
                 "Con síntomas registrados el índice no se aplica"
                 + (f" (sin ellos habría dado {index_without}). " if index_without is not None else ". ")
                 if symptoms
-                else f"Sin veredicto ({sig['recent_days']} días con dato en los últimos {HISTORY_WINDOW_DAYS}; mínimo {MIN_HISTORY_DAYS}). "
+                else f"Sin veredicto ({hist_n} días con dato en los últimos {HISTORY_WINDOW_DAYS}; mínimo {MIN_HISTORY_DAYS}). "
                 if final_score is None
                 else ""
             )

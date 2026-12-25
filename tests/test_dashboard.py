@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime, timedelta
 import http.client
 import json
 import math
@@ -1126,6 +1126,26 @@ class DashboardMetricsTests(unittest.TestCase):
             day = self._symptom_days(nights, {"2025-05-11": keys})["executive_verdict"]["by_day"]["2025-05-11"]
             self.assertIn(label, day["status_label"])
 
+    def test_no_card_suggests_training_with_symptoms(self) -> None:
+        nights = [*_steady_nights(10), ("2025-05-11", 480, 55, 88.0)]
+        day = self._symptom_days(nights, {"2025-05-11": ["fever"]})["executive_verdict"]["by_day"]["2025-05-11"]
+        advice = {i["id"]: i["recommendation"] for i in day["insights"]}
+        for card in ("rhr", "hrv", "load"):
+            self.assertIn("no te guíes por este dato", advice[card], card)
+
+    def test_diary_rejects_future_days_and_shows_a_wrong_year(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _write_wellness(Path(tmp), _steady_nights(12))
+            tomorrow = (date.today() + timedelta(days=1)).isoformat()
+            for extra in ({"symptoms": ["fever"]}, {"rpe": 5}):
+                with self.assertRaisesRegex(ValueError, "future_date"):
+                    save_journal_entry(Path(tmp), {"date": tomorrow, **extra})
+            self.assertFalse((Path(tmp) / "journal.json").exists())
+            save_journal_entry(Path(tmp), {"date": date.today().isoformat(), "rpe": 5})  # hoy si se puede
+        # Un sintoma anotado con el ano pasado sigue activo: el texto debe dejar ver ese ano.
+        old = self._symptom_days(_steady_nights(12), {"2024-05-10": ["fever"]})["executive_verdict"]["by_day"]
+        self.assertIn("desde el 10/05/2024:", old["2025-05-12"]["action_text"])
+
     def test_symptoms_stay_active_until_cleared(self) -> None:
         nights = _steady_nights(20)
         by_day = self._symptom_days(
@@ -1134,7 +1154,7 @@ class DashboardMetricsTests(unittest.TestCase):
         self.assertEqual(by_day["2025-05-09"]["status_level"], "ok")
         self.assertEqual(by_day["2025-05-12"]["status_level"], "alert")
         self.assertTrue(by_day["2025-05-12"]["symptoms"]["carried"])
-        self.assertIn("desde el 10/05", by_day["2025-05-12"]["action_text"])
+        self.assertIn("desde el 10/05:", by_day["2025-05-12"]["action_text"])
         self.assertEqual(by_day["2025-05-13"]["status_level"], "warn")
         # Mas de 7 dias con garganta: consulta. Cuenta desde que empezo ese sintoma.
         self.assertNotIn("consulta al médico", by_day["2025-05-16"]["action_text"])
@@ -1202,6 +1222,79 @@ class DashboardMetricsTests(unittest.TestCase):
             # Con historial pero sin pulso ni HRV de hoy tampoco hay permiso.
             self.assertIsNone(by_day["2025-05-09"]["readiness_score"])
             self.assertEqual(by_day["2025-05-09"]["status_tag"], "SIN DATOS")
+
+    def test_missing_readings_are_not_blamed_on_symptoms(self) -> None:
+        # Diez dias con pulso pero solo tres con HRV; hoy llega solo la HRV.
+        nights = [(d, m, r, h if i < 3 else None) for i, (d, m, r, h) in enumerate(_steady_nights(10))]
+        day = _day_verdict([*nights, ("2025-05-11", 450, None, 84.0)])
+        self.assertEqual(day["status_label"], "Sin veredicto · 3 de 7 días")
+        self.assertIn("7 días con HRV en los últimos 14", day["action_text"])
+        self.assertIn("(3 días con dato", day["formula_note"])
+        self.assertNotIn("síntomas no sirven", day["action_text"])
+
+    def test_formula_never_shows_minus_zero(self) -> None:
+        nights = [(f"2025-05-{i + 1:02d}", 450, 55, 84.0) for i in range(10)]
+        day = _day_verdict([*nights, ("2025-05-11", 450, 55, 84.5)])
+        self.assertIn("Este día: 0,0.", day["formula_note"])
+
+    def test_green_day_names_what_is_off_or_missing(self) -> None:
+        # Pulso algo alto: no frena, pero no se dice que este en el rango habitual.
+        day = _day_verdict([*_steady_nights(10), ("2025-05-11", 450, 57, 84.0)])
+        self.assertEqual(day["status_level"], "ok")
+        self.assertIn("Tu HRV está en tu rango habitual.", day["action_text"])
+        self.assertIn("2 bpm sobre tu base. Por sí solo no basta", day["action_text"])
+        # Sin dato de sueno se avisa: el tope de 4 h no se pudo comprobar.
+        day = _day_verdict([*_steady_nights(10), ("2025-05-11", 0, 55, 84.0)])
+        self.assertEqual(day["status_level"], "ok")
+        self.assertIn("No llegó el sueño de esta noche", day["action_text"])
+
+    @staticmethod
+    def _write_snapshot(base: Path, day: str, sleep_start: int, recovery_hours: int = 0) -> None:
+        """Envio del reloj a las 12:00. sleep_start: minutos desde las 00:00 del dia anterior."""
+        snap = {
+            "received_at": f"{day}T12:00:00-05:00",
+            "payload": {
+                "sleep": {"info": {"totalTime": 450, "startTime": sleep_start, "endTime": sleep_start + 450}},
+                "workout": {"status": {"fullRecoveryTime": recovery_hours}},
+            },
+        }
+        (base / "watch_snapshots" / f"{day}_120000.json").write_text(json.dumps(snap), encoding="utf-8")
+        (base / "watch_latest.json").write_text(json.dumps(snap), encoding="utf-8")
+
+    def test_late_stimulant_is_named_on_a_green_day(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ddir = Path(tmp)
+            _write_wellness(ddir, [*_steady_nights(10), ("2025-05-11", 450, 55, 84.0)])
+            self._write_snapshot(ddir, "2025-05-11", 1440 + 200)
+            before = build_overview(ddir)["executive_verdict"]["by_day"]["2025-05-11"]
+            save_journal_entry(
+                ddir, {"date": "2025-05-10", "preworkout": "Psychotic SAW (1 scoop)", "preworkout_time": "18:00"}
+            )
+            after = build_overview(ddir)["executive_verdict"]["by_day"]["2025-05-11"]
+        self.assertEqual((before["status_level"], after["status_level"]), ("ok", "ok"))
+        self.assertNotIn("estimulante", before["action_text"])
+        self.assertIn("Tomaste un estimulante y te dormiste tarde", after["action_text"])
+
+    def test_live_notes_belong_only_to_the_latest_day(self) -> None:
+        # Las horas de recuperacion y la HRV pendiente son de ahora: no describen un dia pasado.
+        with tempfile.TemporaryDirectory() as tmp:
+            ddir = Path(tmp)
+            tired = [("2025-05-11", 450, 64, 50.0), ("2025-05-12", 450, 64, 50.0)]
+            _write_wellness(ddir, [*_steady_nights(10), *tired], {"2025-05-10": 60.0, "2025-05-11": 60.0})
+            self._write_snapshot(ddir, "2025-05-12", 1440, recovery_hours=31)
+            by_day = build_overview(ddir)["executive_verdict"]["by_day"]
+        for note in ("El reloj estima 31 h", "Provisional hasta confirmar HRV de hoy"):
+            self.assertIn(note, by_day["2025-05-12"]["action_text"])
+            self.assertNotIn(note, by_day["2025-05-11"]["action_text"])
+
+    def test_bedtime_limits(self) -> None:
+        for start, label in ((29, "Alineado"), (30, "Algo tarde"), (119, "Algo tarde"), (120, "Muy tarde")):
+            with tempfile.TemporaryDirectory() as tmp:
+                ddir = Path(tmp)
+                _write_wellness(ddir, [("2025-05-01", 450, 55, 84.0)])
+                self._write_snapshot(ddir, "2025-05-01", 1440 + start)
+                day = build_overview(ddir)["executive_verdict"]["by_day"]["2025-05-01"]
+            self.assertEqual(next(i for i in day["insights"] if i["id"] == "chrono")["status_label"], label, start)
 
     def test_sleep_irregularity_uses_only_last_seven_days(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

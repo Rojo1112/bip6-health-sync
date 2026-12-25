@@ -47,6 +47,12 @@ function build(initial) {
     "journal-status": node(), "btn-save-journal": node(), "btn-save-quick": node(),
   };
   nodes["quick-day-form"].elements.pre_preset = fakeSelect();
+  // Como un <input type="date"> real: una fecha posterior a max no es valida.
+  const dateInput = nodes["journal-form"].elements.date;
+  Object.defineProperty(dateInput, "validity", { get: () => ({ valid: !dateInput.max || dateInput.value <= dateInput.max }) });
+  nodes["journal-form"].reportValidity = () => dateInput.validity.valid;
+  nodes["journal-form"].querySelector = () => null;
+  const shownDays = [];
   nodes["quick-day-form"].contains = () => false;
   const boxes = ["fever", "cough", "none"].map((value) => ({ value, checked: false }));
   const document = {
@@ -67,7 +73,7 @@ function build(initial) {
   // La version anterior no tiene estas piezas: la prueba debe fallar por el dato perdido, no por el nombre.
   const extra = ["readJournalForm", "syncJournalForm"].filter((n) => source.includes(`function ${n}(`));
   const fields = source.match(/^const JOURNAL_FIELDS = \[[\s\S]*?^\];/m)?.[0] || "";
-  const app = new Function("document", "fetch", "state", `
+  const app = new Function("document", "fetch", "state", "setSelectedDay", `
     const CSRF_TOKEN = "", noop = () => {};
     const initAccessibleFormValidation = noop, showToast = noop, ensureSymptomFields = noop, selectActivity = noop;
     const el = (tag, attrs) => ({ value: attrs.value, custom: "data-custom" in attrs });
@@ -77,10 +83,10 @@ function build(initial) {
     ${loadSrc}
     initJournalForm(); initQuickDayForm();
     return { loadOverview };
-  `)(document, fetchStub, { overview: null, selectedDay: null, journalShown: null });
+  `)(document, fetchStub, { overview: null, selectedDay: null, journalShown: null }, (d) => shownDays.push(d));
   const submit = (id) => nodes[id].handlers.submit({ preventDefault() {} });
   return {
-    journal, boxes, app,
+    journal, boxes, app, shownDays,
     diary: nodes["journal-form"].elements, saveDiary: () => submit("journal-form"),
     quick: nodes["quick-day-form"].elements, saveQuick: () => submit("quick-day-form"),
   };
@@ -176,4 +182,22 @@ await t.app.loadOverview(false);
 t.quick.preworkout_time.value = "";
 await t.saveQuick();
 assert.equal(t.journal[DAY].preworkout_time, "17:00", "borro la hora sin avisar");
+
+// 9) Una fecha futura no se guarda ni cambia el dia que se ve; una pasada si.
+t = build({});
+await t.app.loadOverview(false);
+t.diary.date.value = "2999-01-01";
+t.diary.date.handlers.change();
+t.diary.rpe.value = "5";
+await t.saveDiary();
+assert.deepEqual([t.shownDays, t.journal["2999-01-01"]], [[], undefined], "acepto una fecha futura");
+t.diary.date.value = DAY;
+t.diary.date.handlers.change();
+assert.deepEqual(t.shownDays, [DAY]);
+// La que se queda escrita sin salir del campo tambien se frena al guardar.
+t = build({});
+await t.app.loadOverview(false);
+t.diary.date.value = "2999-01-01";
+await t.saveDiary();
+assert.equal(t.journal["2999-01-01"], undefined, "guardo una fecha futura");
 console.log("ok");

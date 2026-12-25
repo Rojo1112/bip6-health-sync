@@ -1425,7 +1425,7 @@ function renderExecutiveVerdict(data) {
       : "Sin síntomas registrados";
     document.getElementById("symptom-verdict-text").textContent = sym
       ? sym.carried
-        ? `Activo desde el ${fmtShortDate(sym.since)}. Márcalo en el Diario cuando ya no tengas ninguno.`
+        ? `Activo desde el ${sym.since.slice(0, 4) === dayKey.slice(0, 4) ? fmtShortDate(sym.since) : sym.since}. Márcalo en el Diario cuando ya no tengas ninguno.`
         : "Registrado en el Diario de este día."
       : cleared
       ? "Lo marcaste en el Diario de este día."
@@ -3765,12 +3765,19 @@ function initJournalForm() {
     document.querySelector("#j-symptoms-options input")?.focus({ preventScroll: true });
   });
 
+  // El Diario no admite días que no han llegado. El formato sueco es AAAA-MM-DD.
+  const limitDate = () => {
+    form.elements.date.max = new Date().toLocaleDateString("sv-SE");
+  };
+  form.elements.date.addEventListener("focus", limitDate);
   form.elements.date.addEventListener("change", () => {
-    if (form.elements.date.value) setSelectedDay(form.elements.date.value);
+    limitDate();
+    if (form.elements.date.value && form.elements.date.validity.valid) setSelectedDay(form.elements.date.value);
   });
 
   form.addEventListener("submit", async (ev) => {
     ev.preventDefault();
+    limitDate();
     if (!form.reportValidity()) {
       form.querySelector(":invalid")?.focus();
       return;

@@ -33,6 +33,7 @@ function fakeSelect() {
 
 function build(initial) {
   const journal = { [DAY]: { ...initial } };
+  const server = { today: DAY };
   const node = (extra = {}) => ({
     handlers: {}, value: "", textContent: "", classList: { add() {}, remove() {} }, focus() {},
     addEventListener(type, fn) { this.handlers[type] = fn; }, ...extra,
@@ -55,6 +56,7 @@ function build(initial) {
   const shownDays = [];
   nodes["quick-day-form"].contains = () => false;
   const boxes = ["fever", "cough", "none"].map((value) => ({ value, checked: false }));
+  const state = { overview: null, selectedDay: null, followToday: true, lastFormInput: 0, journalShown: null };
   const document = {
     getElementById: (id) => nodes[id] || null,
     querySelectorAll: (q) => (q.endsWith(":checked") ? boxes.filter((b) => b.checked) : boxes),
@@ -65,13 +67,13 @@ function build(initial) {
       journal[date] = { ...entry, symptoms: "symptoms" in entry ? entry.symptoms : journal[date]?.symptoms ?? null };
       return { ok: true, json: async () => ({ ok: true, date }) };
     }
-    return { ok: true, json: async () => structuredClone({ today: DAY, daily_series: [{ date: DAY }], journal, symptom_options: [{}],
+    return { ok: true, json: async () => structuredClone({ today: server.today, daily_series: [{ date: DAY }, { date: server.today }], journal, symptom_options: [{}],
       energy_and_load: { by_day: {} } }) };
   };
   const names = ["populateSymptoms", "readSymptoms", "populateJournalForm", "initJournalForm", "initQuickDayForm",
     "renderEnergyAndLoad", "showQuickPreworkout", "syncQuickForm"];
   // La version anterior no tiene estas piezas: la prueba debe fallar por el dato perdido, no por el nombre.
-  const extra = ["readJournalForm", "syncJournalForm"].filter((n) => source.includes(`function ${n}(`));
+  const extra = ["readJournalForm", "syncJournalForm", "hasUnsavedJournal", "isEditingForm", "rollToToday"].filter((n) => source.includes(`function ${n}(`));
   const fields = source.match(/^const JOURNAL_FIELDS = \[[\s\S]*?^\];/m)?.[0] || "";
   const app = new Function("document", "fetch", "state", "setSelectedDay", `
     const CSRF_TOKEN = "", noop = () => {};
@@ -82,11 +84,11 @@ function build(initial) {
     ${[...names, ...extra].map(pick).join("\n")}
     ${loadSrc}
     initJournalForm(); initQuickDayForm();
-    return { loadOverview };
-  `)(document, fetchStub, { overview: null, selectedDay: null, journalShown: null }, (d) => shownDays.push(d));
+    return { loadOverview, rollToToday: typeof rollToToday === "function" ? rollToToday : noop };
+  `)(document, fetchStub, state, (d) => shownDays.push(d));
   const submit = (id) => nodes[id].handlers.submit({ preventDefault() {} });
   return {
-    journal, boxes, app, shownDays,
+    journal, boxes, app, shownDays, state, document, server,
     diary: nodes["journal-form"].elements, saveDiary: () => submit("journal-form"),
     quick: nodes["quick-day-form"].elements, saveQuick: () => submit("quick-day-form"),
   };
@@ -200,4 +202,51 @@ await t.app.loadOverview(false);
 t.diary.date.value = "2999-01-01";
 await t.saveDiary();
 assert.equal(t.journal["2999-01-01"], undefined, "guardo una fecha futura");
+
+// 10) Una pagina abierta desde ayer pasa a hoy: ni el consejo ni el Diario se quedan en ayer.
+const NEXT = "2025-05-05";
+t = build({ rpe: 3 });
+await t.app.loadOverview(false);
+t.server.today = NEXT;
+t.document.hidden = true;
+t.app.rollToToday();
+await new Promise((ok) => setTimeout(ok, 5));
+assert.equal(t.state.selectedDay, DAY, "recargo con la pagina oculta");
+t.document.hidden = false;
+t.app.rollToToday();
+await new Promise((ok) => setTimeout(ok, 5));
+assert.deepEqual([t.state.selectedDay, t.diary.date.value, t.diary.rpe.value], [NEXT, NEXT, ""], "se quedo en ayer");
+
+// Lo que estaba a medio escribir en el Diario sigue siendo de ayer.
+t = build({});
+await t.app.loadOverview(false);
+t.diary.notes.value = "de ayer";
+t.server.today = NEXT;
+await t.app.loadOverview(true);
+assert.deepEqual([t.state.selectedDay, t.diary.date.value, t.diary.notes.value], [NEXT, DAY, "de ayer"]);
+
+// Si se mira un dia anterior no se mueve; si se esta escribiendo, espera, pero no toda la noche.
+t = build({});
+await t.app.loadOverview(false);
+t.state.followToday = false;
+t.server.today = NEXT;
+await t.app.loadOverview(true);
+assert.equal(t.state.selectedDay, DAY, "saco al usuario del dia que miraba");
+t.state.followToday = true;
+let blurred = 0;
+t.document.activeElement = { closest: () => ({}), blur: () => { blurred += 1; } };
+t.state.lastFormInput = Date.now();
+await t.app.loadOverview(true);
+assert.equal(t.state.selectedDay, DAY, "cambio de dia mientras se escribia");
+t.state.lastFormInput = Date.now() - 3600000;
+await t.app.loadOverview(true);
+assert.deepEqual([t.state.selectedDay, blurred], [NEXT, 1], "un foco olvidado dejo la pagina en ayer");
+
+// Elegir hoy en el selector vuelve a seguir el dia; elegir otro lo deja fijo.
+const choose = new Function("state", "day", `
+  const ${[...new Set(pick("setSelectedDay").match(/\b(?:render|populate)\w+/g))].map((n) => `${n} = () => {}`).join(", ")};
+  ${pick("setSelectedDay")}
+  setSelectedDay(day); return state.followToday;`);
+const seen = { overview: { today: NEXT, daily_series: [{ date: DAY }, { date: NEXT }] } };
+assert.deepEqual([choose(seen, DAY), choose(seen, NEXT)], [false, true]);
 console.log("ok");

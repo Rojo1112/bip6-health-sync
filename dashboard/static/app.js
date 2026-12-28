@@ -9,6 +9,8 @@ const state = {
   overview: null,
   activeTabId: "main-panel-verdict",
   selectedDay: null,
+  followToday: true,       // false mientras se mira un día anterior elegido a mano
+  lastFormInput: 0,        // hora de la última edición en un formulario
   selectedActivityId: null,
   selectedActivityDetail: null,
   selectedAlgoId: "load",
@@ -470,13 +472,31 @@ function initMainTabs() {
 
 // -------------------- Navegación global de días + Monitor Cardíaco --------------------
 
-function fmtWatchBias(pct, verbose = false) {
-  if (pct === null || pct === undefined || Number.isNaN(Number(pct))) return "—";
-  const v = Number(pct);
-  const abs = Math.abs(v);
-  if (abs < 0.5) return verbose ? "sin sesgo frente al reloj" : "sin sesgo";
-  if (v < 0) return verbose ? `reloj subestimó ${abs.toFixed(1)} %` : `reloj ↓${Math.round(abs)}%`;
-  return verbose ? `reloj sobrestimó ${abs.toFixed(1)} %` : `reloj ↑${Math.round(abs)}%`;
+// Error del reloj como rango: con tu pico observado y con el máximo configurado en el reloj. Tu HRmáx real no está medida.
+function fmtWatchBias(pct, hiPct, verbose = false) {
+  const vals = [pct, hiPct].filter((v) => v !== null && v !== undefined && !Number.isNaN(Number(v))).map(Number);
+  if (!vals.length) return "—";
+  if (vals.every((v) => Math.abs(v) < 0.5)) return verbose ? "sin sesgo frente al reloj" : "sin sesgo";
+  const num = (v) => (verbose ? v.toFixed(1) : String(Math.round(v)));
+  const lo = Math.min(...vals);
+  const hi = Math.max(...vals);
+  if (lo < 0 && hi > 0) return `reloj entre −${num(-lo)} y +${num(hi)}${verbose ? " " : ""}%`;
+  const [small, big] = vals.map(Math.abs).sort((a, b) => a - b).map(num).filter((v, i, all) => all.indexOf(v) === i);
+  const range = big === undefined ? small : `${small}–${big}`;
+  if (verbose) return `reloj ${lo < 0 ? "subestimó" : "sobrestimó"} ${range} %`;
+  return `reloj ${lo < 0 ? "↓" : "↑"}${range}%`;
+}
+
+// Diferencia con tu base personal. Sin base suficiente no hay diferencia: un 0 diría que estás igual que siempre.
+function fmtDelta(delta) {
+  if (delta === null || delta === undefined) return "sin base";
+  return `${delta > 0 ? "+" : ""}${delta}`;
+}
+
+// Media del pulso dormido; "≈" cuando la hora de la curva es dudosa y pudo entrar algún minuto despierto.
+function fmtNightHr(row) {
+  if (row?.sleep_hr_mean === null || row?.sleep_hr_mean === undefined) return "—";
+  return `${row.sleep_hr_aligned ? "" : "≈"}${row.sleep_hr_mean} bpm`;
 }
 
 function getSelectedDayRow() {
@@ -489,6 +509,7 @@ function setSelectedDay(dateStr) {
   if (!series.length) return;
   const exists = series.some((d) => d.date === dateStr);
   state.selectedDay = exists ? dateStr : series[series.length - 1].date;
+  state.followToday = state.selectedDay === state.overview.today;
 
   renderDayNavigator(state.overview);
   renderExecutiveVerdict(state.overview);
@@ -637,10 +658,11 @@ function buildMiniSparkSvg(values, colorVar) {
 
 function renderKpis(data) {
   const series = data.daily_series || [];
-  const r7 = data.rolling_7d || {};
   const dev = data.device || {};
   const row = getSelectedDayRow();
   if (!row) return;
+  // Media de los 7 días que terminan en el día elegido; si falta, "—", nunca la de hoy.
+  const r7 = (data.rolling_7d_by_day || {})[row.date] || {};
 
   const idx = series.findIndex((d) => d.date === row.date);
   const prevWithRhr = [...series.slice(0, idx)].reverse().find((d) => d.rhr !== null);
@@ -659,13 +681,15 @@ function renderKpis(data) {
 
   if (pRhrVal) pRhrVal.textContent = row.rhr !== null ? `${row.rhr}` : "—";
   if (pRhrDelta) {
-    pRhrDelta.textContent = rhrDelta !== null ? `${rhrDelta > 0 ? "+" : ""}${rhrDelta} bpm` : "Medido";
+    pRhrDelta.textContent = rhrDelta !== null ? `${rhrDelta > 0 ? "+" : ""}${rhrDelta} bpm` : row.rhr !== null ? "Medido" : "Sin dato";
     pRhrDelta.className = `obs-chip ${
       rhrDelta === null ? "obs-chip-muted" : rhrDelta <= 0 ? "obs-chip-ok" : rhrDelta >= 3 ? "obs-chip-warn" : "obs-chip-muted"
     }`;
   }
   if (pRhrMeta) {
-    pRhrMeta.textContent = `Media 7d: ${r7.rhr_avg ?? "—"} bpm · Fuente: ${row.rhr_source === "watch" ? "reloj" : "Intervals"}`;
+    pRhrMeta.textContent = `Media 7d: ${r7.rhr_avg ?? "—"} bpm${
+      row.rhr !== null ? ` · Fuente: ${row.rhr_source === "watch" ? "reloj" : "Intervals"}` : ""
+    }`;
   }
   if (pRhrSpark) {
     const wd = (data.watch_days_detail || {})[row.date];
@@ -730,6 +754,7 @@ function renderKpis(data) {
         ? `SpO₂ ${sp.median}% · ${sp.lt90_clustered_pairs} par <90%`
         : `SpO₂ ${sp.median}%`
       : `Media 7d: ${fmtMin(r7.sleep_avg_min)}`;
+    if (row.nap_min) pSpo2Mini.textContent += ` · siesta ${fmtMin(row.nap_min)}`;
   }
 
   // Pilar 3: Pulso (última lectura óptica) + HRV + Pasos/Batería
@@ -800,12 +825,10 @@ function renderKpis(data) {
         ? `SIN SESIONES EL ${fmtShortDate(row.date)} · ÚLTIMO TROTE (${fmtShortDate(rf.date)})`
         : `ÚLTIMO TROTE SUSTANCIAL (${fmtShortDate(rf.date)})`;
     }
-    tHead.textContent = `${rf.distance_km} km · TRIMP ${rf.banister_real_m ?? "—"} (${fmtWatchBias(rf.watch_bias_pct)})`;
+    tHead.textContent = `${rf.distance_km} km · TRIMP ${rf.banister_real_m ?? "—"} (${fmtWatchBias(rf.watch_bias_pct, rf.watch_bias_hi_pct)})`;
     if (tSub) {
       tSub.textContent = nn
-        ? `Noche siguiente (${fmtShortDate(nn.date)}): ${fmtMin(nn.sleep_net_min)} · rHR ${nn.rhr ?? "—"} bpm (${
-            nn.rhr_delta > 0 ? "+" : ""
-          }${nn.rhr_delta ?? 0})`
+        ? `Noche siguiente (${fmtShortDate(nn.date)}): ${fmtMin(nn.sleep_net_min)} · rHR ${nn.rhr ?? "—"} bpm (${fmtDelta(nn.rhr_delta)})`
         : `${rf.name} · FC ${rf.hr_avg ?? "—"}/${rf.hr_max ?? "—"} bpm`;
     }
     tStats.replaceChildren(
@@ -899,11 +922,10 @@ function renderAlgorithmLab(data) {
     const c = algo.calibration;
     const realTotal = state.banisterCoef === "f" ? c.total_real_f : c.total_real_m;
     const coefLbl = state.banisterCoef === "f" ? "k=1,67 / Y=0,86" : "k=1,92 / Y=0,64";
-    const diffPct = realTotal > 0 ? (((c.total_watch_cfg - realTotal) / realTotal) * 100).toFixed(1) : "0";
     document.getElementById("algo-open-val").textContent =
       `TRIMPexp total: ${realTotal} (${coefLbl}) vs ${c.total_watch_cfg} sin calibrar`;
     document.getElementById("algo-open-feedback").textContent =
-      `Retroalimentación calibrada: con tu rHR real (${c.rhr_real_mean} bpm) y HRmax observado (${c.hrmax_obs} bpm), las zonas por defecto del Bip 6 (${c.watch_rhr_cfg}/${c.watch_hrmax_cfg} bpm) generan un sesgo de ${diffPct} % en el total de tus ${algo.activities.length} sesiones. ${
+      `Retroalimentación calibrada: tu reposo medido es ${c.rhr_real_mean} bpm y el reloj usa ${c.watch_rhr_cfg}. Tu máximo no está medido: ${c.hrmax_obs} bpm es el pico más alto visto y el real puede ser mayor (el reloj supone ${c.watch_hrmax_cfg}). En el total de tus ${algo.activities.length} sesiones: ${fmtWatchBias(c.overall_bias_pct, c.overall_bias_hi_pct, true)}. ${
         state.compareWatchCfg ? "Las barras ámbar muestran ese sesgo sesión por sesión." : "Mostrando solo TRIMPexp calibrado vs Intervals."
       }`;
   } else {
@@ -1022,7 +1044,7 @@ function renderAlgorithmComparisonChart(algo, data) {
         bindHoverTooltip(
           rect,
           () =>
-            `${a.date} · ${a.name}\n${b.label}: ${b.val}\nCalibrado: ${realV} · Sin calibrar: ${watchV} (${fmtWatchBias(a.watch_bias_pct, true)})\nIntervals TRIMP: ${ivV}${
+            `${a.date} · ${a.name}\n${b.label}: ${b.val}\nCalibrado: ${realV} · Sin calibrar: ${watchV} (${fmtWatchBias(a.watch_bias_pct, a.watch_bias_hi_pct, true)})\nIntervals TRIMP: ${ivV}${
               a.pahr
                 ? `\nPa:Hr: ${a.pahr.pahr_pct !== null && a.pahr.pahr_pct !== undefined ? `${a.pahr.pahr_pct >= 0 ? "+" : ""}${a.pahr.pahr_pct} %` : "N/A"} (${a.pahr.caveat_short})`
                 : ""
@@ -1300,16 +1322,21 @@ function renderExecutiveVerdict(data) {
   const stage = document.getElementById("obs-ring-stage");
   if (!v || !gaugeBox) return;
 
+  // Lo de hoy (v) solo vale para hoy: si otro día no trae veredicto, se dice, no se le presta el de hoy.
   const dayKey = state.selectedDay || v.date;
-  const dayEval = (v.by_day && dayKey && v.by_day[dayKey]) || null;
-  const activeDate = dayEval?.date || v.date;
-  const activeLevel = dayEval?.status_level || v.status_level;
-  const activeLabel = dayEval?.status_label || v.status_label;
-  const activeAction = dayEval?.action_text || (v.cards || [])[0]?.text || "";
-  const activeFormula = dayEval?.formula_note || v.formula_note || "";
+  const dayEval =
+    (v.by_day && dayKey && v.by_day[dayKey]) ||
+    (dayKey === v.date
+      ? { ...v, action_text: (v.cards || [])[0]?.text }
+      : { status_level: "info", status_tag: "SIN DATOS", status_label: "Sin veredicto de este día" });
+  const activeDate = dayKey;
+  const activeLevel = dayEval.status_level;
+  const activeLabel = dayEval.status_label;
+  const activeAction = dayEval.action_text || "";
+  const activeFormula = dayEval.formula_note || "";
 
   // Sin historial o sin datos no hay puntaje: se muestra "—", nunca un 0 %.
-  const rawScore = dayEval ? dayEval.readiness_score : v.readiness_score;
+  const rawScore = dayEval.readiness_score;
   const hasScore = typeof rawScore === "number";
   const score = hasScore ? Math.max(0, Math.min(100, rawScore)) : 0;
   const strokeColor =
@@ -1338,10 +1365,7 @@ function renderExecutiveVerdict(data) {
   arc.style.strokeDasharray = `${circ.toFixed(1)}`;
   arc.style.strokeDashoffset = `${startOffset.toFixed(1)}`;
 
-  const statusTag =
-    dayEval?.status_tag ||
-    v.status_tag ||
-    "SIN VEREDICTO";
+  const statusTag = dayEval.status_tag || "SIN VEREDICTO";
   const animate = hasScore && !isMotionPaused();
   const scoreTextNode = document.createTextNode(hasScore ? `${animate ? prevScore : score}%` : "—");
 
@@ -1401,7 +1425,7 @@ function renderExecutiveVerdict(data) {
 
   // Cómo dormiste: mensaje aparte, no cambia el índice de entreno.
   const sleepBox = document.getElementById("sleep-verdict");
-  const sleep = dayEval?.sleep || v.sleep;
+  const sleep = dayEval.sleep;
   if (sleepBox) {
     sleepBox.hidden = !sleep;
     if (sleep) {
@@ -2016,9 +2040,7 @@ function renderCrossAnalysis(data) {
       const cls = g.category === "run" ? "cat-run" : g.category === "other" ? "cat-other" : "cat-rest";
       const badgeCls = g.category === "run" ? "obs-chip-alert" : g.category === "other" ? "obs-chip-warn" : "obs-chip-ok";
       const rhrDeltaStr =
-        g.rhr_delta_avg !== null && g.rhr_delta_avg !== undefined
-          ? `${g.rhr_delta_avg > 0 ? "+" : ""}${g.rhr_delta_avg}`
-          : "—";
+        g.rhr_delta_avg !== null && g.rhr_delta_avg !== undefined ? `${fmtDelta(g.rhr_delta_avg)}, n=${g.rhr_delta_n}` : "sin base";
       const spo2Str =
         g.spo2_median_avg !== null && g.spo2_median_avg !== undefined
           ? `${g.spo2_median_avg}/${g.spo2_p05_avg ?? "—"}% (${g.spo2_lt90_clustered_total} par<90)`
@@ -2052,7 +2074,10 @@ function renderCrossAnalysis(data) {
           ]),
           el("div", { class: "cg-stat" }, [
             el("span", { text: "Pulso noche" }),
-            el("strong", { text: g.sleep_hr_avg !== null ? `${g.sleep_hr_avg} bpm` : "—" }),
+            el("strong", {
+              title: "Solo noches con la hora del pulso fiable",
+              text: g.sleep_hr_avg !== null ? `${g.sleep_hr_avg} bpm (n=${g.sleep_hr_n})` : "—",
+            }),
           ]),
           el("div", { class: "cg-stat" }, [
             el("span", { text: "SpO₂ med/p05" }),
@@ -2087,7 +2112,7 @@ function renderCrossAnalysis(data) {
 
       const rhrTxt =
         row.rhr !== null
-          ? `${row.rhr} bpm${row.rhr_delta !== null ? ` (${row.rhr_delta > 0 ? "+" : ""}${row.rhr_delta})` : ""}`
+          ? `${row.rhr} bpm${row.rhr_delta !== null ? ` (${fmtDelta(row.rhr_delta)})` : ""}`
           : "—";
       const spTxt =
         row.spo2_median !== null && row.spo2_median !== undefined
@@ -2110,7 +2135,7 @@ function renderCrossAnalysis(data) {
         ]),
         el("td", { text: row.sleep_net_min ? fmtMin(row.sleep_net_min) : "—" }),
         el("td", { text: rhrTxt }),
-        el("td", { text: row.sleep_hr_mean !== null ? `${row.sleep_hr_mean} bpm` : "—" }),
+        el("td", { text: fmtNightHr(row) }),
         el("td", { text: row.hrv_rmssd !== null ? `${row.hrv_rmssd} ms` : "—" }),
         el("td", { text: spTxt }),
         el("td", { text: "null" }),
@@ -2136,7 +2161,7 @@ function renderWorkoutsCross(data) {
       el("div", { class: "chart-empty", text: "Aún no hay trotes en la ventana cargada (las caminatas en banda no cuentan)." })
     );
   } else {
-    const rhrBad = rf.next_night && rf.next_night.rhr_delta !== null && rf.next_night.rhr_delta >= 3;
+    const rhrBad = Boolean(rf.next_night?.rhr_high);
     const lateAl = rf.late_exercise_alert;
     rfBadge.textContent = lateAl ? `Regla <4 h (${lateAl.gap_label})` : rhrBad ? "rHR alta al día siguiente" : "Respuesta controlada";
     rfBadge.className = `obs-chip ${lateAl || rhrBad ? "obs-chip-warn" : "obs-chip-ok"}`;
@@ -2171,7 +2196,7 @@ function renderWorkoutsCross(data) {
             el("span", { text: `Ritmo: ${fmtPace(rf.pace_s_km)}` }),
             el("span", { text: `FC: ${rf.hr_avg ?? "—"} / ${rf.hr_max ?? "—"} bpm` }),
             el("span", {
-              text: `TRIMP cal.: ${rf.banister_real_m ?? "—"} (${fmtWatchBias(rf.watch_bias_pct, true)})`,
+              text: `TRIMP cal.: ${rf.banister_real_m ?? "—"} (${fmtWatchBias(rf.watch_bias_pct, rf.watch_bias_hi_pct, true)})`,
             }),
             el("span", {
               text: `Pa:Hr: ${rf.pahr_pct !== null ? `${rf.pahr_pct >= 0 ? "+" : ""}${rf.pahr_pct}%` : "—"} [${rf.pahr_caveat || "sin barómetro"}]`,
@@ -2185,8 +2210,8 @@ function renderWorkoutsCross(data) {
             ? el("div", { class: "run-focus-metrics" }, [
                 el("span", { text: `Sueño neto: ${fmtMin(nn.sleep_net_min)}` }),
                 el("span", { text: `Fases*: Prof. ${nn.deep_pct ?? "—"}% · REM ${nn.rem_pct ?? "—"}%` }),
-                el("span", { text: `rHR: ${nn.rhr ?? "—"} bpm (${nn.rhr_delta > 0 ? "+" : ""}${nn.rhr_delta ?? 0})` }),
-                el("span", { text: `Pulso nocturno: ${nn.sleep_hr_mean ?? "—"} bpm` }),
+                el("span", { text: `rHR: ${nn.rhr ?? "—"} bpm (${fmtDelta(nn.rhr_delta)})` }),
+                el("span", { text: `Pulso nocturno: ${fmtNightHr(nn)}` }),
                 el("span", { text: `SpO₂: med ${nn.spo2_median ?? "—"}% / p05 ${nn.spo2_p05 ?? "—"}% (${nn.spo2_lt90_clustered ?? 0} par<90)` }),
                 el("span", { text: lateAl ? `Leota <4 h: fin ${lateAl.act_end_hhmm} → sueño ${lateAl.sleep_start_hhmm} (${lateAl.gap_label})` : "Respiración: null" }),
               ])
@@ -2214,7 +2239,7 @@ function renderWorkoutsCross(data) {
         nn.n_nights > 0
           ? `Noche sig. (n=${nn.n_nights}${nn.n_nights < 5 ? "<5" : ""}): ${nn.sleep_avg_min ? fmtMin(nn.sleep_avg_min) : "—"} · rHR ${
               nn.rhr_avg ?? "—"
-            } (${nn.rhr_delta_avg !== null && nn.rhr_delta_avg !== undefined ? `${nn.rhr_delta_avg > 0 ? "+" : ""}${nn.rhr_delta_avg}` : "—"}) · SpO₂ med ${
+            } (${fmtDelta(nn.rhr_delta_avg)}${nn.rhr_delta_n ? `, n=${nn.rhr_delta_n}` : ""}) · SpO₂ med ${
               nn.spo2_median_avg ?? "—"
             }% (p05 ${nn.spo2_p05_avg ?? "—"}%)`
           : "Sin noche posterior en ventana.";
@@ -2260,7 +2285,7 @@ function renderWorkoutsCross(data) {
             el("div", { class: "cg-stat" }, [
               el("span", { text: "TRIMP cal." }),
               el("strong", {
-                text: `${wt.banister_real_m_total} · ${fmtWatchBias(wt.watch_bias_pct)}`,
+                text: `${wt.banister_real_m_total} · ${fmtWatchBias(wt.watch_bias_pct, wt.watch_bias_hi_pct)}`,
               }),
             ]),
           ]),
@@ -2323,14 +2348,19 @@ function renderContrastSection(data) {
     return;
   }
 
+  // La auditoría describe el día en que se hizo: pasado ese día, sus consejos "de hoy" ya no aplican.
+  const auditDay = String(audit.audited_at || "").slice(0, 10);
+  const stale = auditDay !== data.today;
   const sb = statusBadgeInfo(audit.status_level);
-  aSt.textContent = sb.label;
-  aSt.className = `badge ${sb.cls}`;
+  aSt.textContent = stale ? "Vencida" : sb.label;
+  aSt.className = `badge ${stale ? "badge-warn" : sb.cls}`;
   aConf.textContent = `Confianza: ${audit.confidence || "media"}`;
   aConf.className = `badge ${audit.confidence === "baja" ? "badge-warn" : "badge-info"}`;
   aMeta.textContent = `${audit.auditor || "Auditoría biométrica"} · ${fmtClockFromIso(audit.audited_at)} (${audit.data_range || ""})`;
-  aHead.textContent = audit.headline || "";
-  aSum.textContent = audit.summary || "";
+  aHead.textContent = stale
+    ? `Auditoría vencida: describe el ${auditDay ? fmtShortDate(auditDay) : "día en que se hizo (sin fecha)"}, no hoy.`
+    : audit.headline || "";
+  aSum.textContent = `${stale && audit.headline ? `Decía: ${audit.headline} ` : ""}${audit.summary || ""}`;
 
   aFindings.replaceChildren(
     ...(audit.cross_signal_findings || []).map((f) =>
@@ -2341,7 +2371,12 @@ function renderContrastSection(data) {
       ])
     )
   );
-  aRecs.replaceChildren(...(audit.recommendations_today || []).map((r) => el("li", { text: r })));
+  aRecs.replaceChildren(
+    ...(stale
+      ? ["Los consejos de esa auditoría eran para su día y no se muestran. Para hoy, guíate por la vista Hoy."]
+      : audit.recommendations_today || []
+    ).map((r) => el("li", { text: r }))
+  );
   aRisks.replaceChildren(...(audit.risks_and_biases || []).map((r) => el("li", { text: r })));
 }
 
@@ -3167,7 +3202,7 @@ function renderSleepChart(data) {
     bindHoverTooltip(
       g,
       () =>
-        `${d.date}${d.sleep_start ? ` (${d.sleep_start}–${d.sleep_end})` : ""}\nSueño neto: ${fmtMin(d.sleep_net_min)} · Pts*: ${d.sleep_score ?? "—"}${
+        `${d.date}${d.sleep_start ? ` (${d.sleep_start}–${d.sleep_end})` : ""}\nSueño neto: ${fmtMin(d.sleep_net_min)}${d.nap_min ? ` + siesta ${fmtMin(d.nap_min)}` : ""} · Pts*: ${d.sleep_score ?? "—"}${
           hasStages ? `\nProfundo: ${d.deep_min}m · REM: ${d.rem_min}m · Ligero: ${d.light_min}m` : "\n(Solo total Intervals.icu)"
         }\n(Clic para seleccionar día)`
     );
@@ -3175,7 +3210,7 @@ function renderSleepChart(data) {
   });
 
   box.replaceChildren(svg);
-  note.textContent = `Línea verde: referencia 7 h · Media 7d: ${fmtMin(data.rolling_7d?.sleep_avg_min)} · Clic en cualquier barra para navegar a ese día.`;
+  note.textContent = `Línea verde: referencia 7 h · Media 7 días hasta el ${fmtShortDate(state.selectedDay)}: ${fmtMin((data.rolling_7d_by_day || {})[state.selectedDay]?.sleep_avg_min)} · Clic en cualquier barra para navegar a ese día.`;
 }
 
 function renderSpo2Chart(data) {
@@ -3484,7 +3519,7 @@ function renderActivityInspector(act) {
     banVal !== null
       ? el("span", {}, [
           el("strong", { text: "Banister cal.: " }),
-          `${banVal} (${fmtWatchBias(cmp.watch_bias_pct)})`,
+          `${banVal} (${fmtWatchBias(cmp.watch_bias_pct, cmp.watch_bias_hi_pct)})`,
         ])
       : null,
     cmp?.pahr
@@ -3737,6 +3772,14 @@ function syncJournalForm() {
   if (current.symptoms === shown.symptoms) populateSymptoms(dateStr);
 }
 
+function hasUnsavedJournal() {
+  const form = document.getElementById("journal-form");
+  const shown = state.journalShown;
+  if (!form || !shown) return false;
+  const current = readJournalForm(form);
+  return Object.keys(shown).some((k) => current[k] !== shown[k]);
+}
+
 function populateJournalForm(dateStr) {
   const form = document.getElementById("journal-form");
   if (!form) return;
@@ -3857,7 +3900,7 @@ function renderDailyTable(data) {
 
       return el("tr", { class: selected ? "is-selected" : null }, [
         el("th", { scope: "row" }, [dateBtn]),
-        el("td", { text: d.sleep_net_min ? fmtMin(d.sleep_net_min) : "—" }),
+        el("td", { text: d.sleep_net_min ? `${fmtMin(d.sleep_net_min)}${d.nap_min ? ` + ${fmtMin(d.nap_min)} siesta` : ""}` : "—" }),
         el("td", { text: d.sleep_score !== null ? `${d.sleep_score}` : "—" }),
         el("td", { text: d.rhr !== null ? `${d.rhr}` : "—" }),
         el("td", { text: d.hrv_rmssd !== null ? `${d.hrv_rmssd}` : "—" }),
@@ -3913,8 +3956,12 @@ async function loadOverview(isAutoUpdate = false) {
     const firstLoad = state.overview === null;
     state.overview = data;
 
-    if (!state.selectedDay && data.daily_series?.length) {
-      state.selectedDay = data.daily_series[data.daily_series.length - 1].date;
+    // Al cambiar de día la página pasa a hoy, salvo que se esté mirando otro día o escribiendo en un formulario.
+    const dayBefore = state.selectedDay;
+    if (state.followToday && data.daily_series?.length && !(dayBefore && isEditingForm())) {
+      state.selectedDay = data.today;
+      // Con el foco dentro, el registro rápido no se refresca y guardaría lo de ayer en hoy.
+      if (dayBefore && dayBefore !== data.today) document.activeElement?.blur?.();
     }
 
     renderSyncStrip(data);
@@ -3937,7 +3984,11 @@ async function loadOverview(isAutoUpdate = false) {
     renderJournalCurve(data);
     renderDailyTable(data);
     ensureSymptomFields(data);
-    if (!firstLoad) syncJournalForm();
+    if (!firstLoad) {
+      const untouched = !hasUnsavedJournal();
+      syncJournalForm();
+      if (untouched && dayBefore && dayBefore !== state.selectedDay) populateJournalForm(state.selectedDay);
+    }
 
     if (firstLoad) {
       populateJournalForm(state.selectedDay || data.today);
@@ -3952,6 +4003,27 @@ async function loadOverview(isAutoUpdate = false) {
   } catch (err) {
     showToast(`No se pudieron cargar los datos: ${err.message}`);
   }
+}
+
+// El foco puede quedarse en un campo toda la noche: solo cuenta como edición si se escribió hace poco.
+function isEditingForm() {
+  return Boolean(document.activeElement?.closest?.("form")) && Date.now() - state.lastFormInput < 600000;
+}
+
+// Una página abierta desde ayer no debe seguir mostrando el consejo de ayer como si fuera el de hoy.
+function rollToToday() {
+  if (!state.overview || document.hidden || isEditingForm()) return;
+  const today = new Date().toLocaleDateString("sv-SE");
+  const behind = state.followToday && state.selectedDay && state.selectedDay !== state.overview.today;
+  if (state.overview.today !== today || behind) loadOverview();
+}
+
+function initDayRollover() {
+  document.addEventListener("input", (ev) => {
+    if (ev.target.closest?.("form")) state.lastFormInput = Date.now();
+  });
+  setInterval(rollToToday, 60000);
+  document.addEventListener("visibilitychange", rollToToday);
 }
 
 function initLiveEvents() {
@@ -4072,7 +4144,7 @@ function initControls() {
   const briefBtn = document.getElementById("btn-agent-brief");
   briefBtn?.addEventListener("click", () => exportAgentBrief(briefBtn));
 
-  // Refrescar Intervals.icu
+  // Botón "Sincronizar": baja lo nuevo de Intervals.icu
   const syncBtn = document.getElementById("btn-sync-intervals");
   syncBtn?.addEventListener("click", async () => {
     syncBtn.disabled = true;
@@ -4105,3 +4177,4 @@ initQuickDayForm();
 initJournalForm();
 loadOverview(false);
 initLiveEvents();
+initDayRollover();

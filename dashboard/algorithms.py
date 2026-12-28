@@ -165,6 +165,23 @@ def hrv_trend(daily_series: list[dict[str, Any]], day_str: str, sick_days: set[s
     return sum(lns) / len(lns) if len(lns) >= MIN_TREND_NIGHTS else None
 
 
+def _pct_off(value: float, reference: float) -> float | None:
+    return round((value - reference) / reference * 100.0, 1) if reference > 0 else None
+
+
+def watch_bias_text(with_peak: float | None, with_watch_max: float | None) -> str:
+    """Error de la carga del reloj como rango: la HRmax real no esta medida, solo se conoce el pico visto."""
+    vals = sorted(v for v in (with_peak, with_watch_max) if v is not None)
+    if not vals:
+        return "sin comparación con el reloj"
+    lo, hi = vals[0], vals[-1]
+    if lo < 0 < hi:
+        return f"el error del reloj va de {lo} % a +{hi} %"
+    verb = "subestima" if lo < 0 else "sobrestima"
+    small, big = sorted((abs(lo), abs(hi)))
+    return f"el reloj {verb} la carga " + (f"un {big} %" if small == big else f"entre {small} % y {big} %")
+
+
 def _median(ordered: list[float]) -> float:
     mid = len(ordered) // 2
     return ordered[mid] if len(ordered) % 2 else (ordered[mid - 1] + ordered[mid]) / 2.0
@@ -305,13 +322,16 @@ def build_algorithm_audit(
     watch_rhr_cfg = int(wk_zones.get("rest") or 65) if isinstance(wk_zones, dict) else 65
     wk_range = wk_zones.get("range") if isinstance(wk_zones, dict) and isinstance(wk_zones.get("range"), list) else []
     watch_hrmax_cfg = int(wk_range[-1]) if wk_range else 199
+    # El pico observado es un minimo: la HRmax real puede ser mayor y ninguna prueba la ha medido.
     hrmax_obs = max([int(a["hr_max"]) for a in activities if a.get("hr_max")] or [190])
+    hrmax_hi = max(hrmax_obs, watch_hrmax_cfg)
     outdoor_runs_n = sum(1 for a in activities if a.get("cross_type", a.get("type")) == "Run")
 
     act_comparisons: list[dict[str, Any]] = []
     total_real_m = 0.0
     total_real_f = 0.0
     total_watch_cfg = 0.0
+    total_real_hi = 0.0
     total_iv_trimp = 0.0
 
     for a in activities:
@@ -324,7 +344,9 @@ def build_algorithm_audit(
         tr_real_m = _banister_trimp_from_stream(times, hrs, rhr_real_mean, float(hrmax_obs), 0.64, 1.92)
         tr_real_f = _banister_trimp_from_stream(times, hrs, rhr_real_mean, float(hrmax_obs), 0.86, 1.67)
         tr_watch = _banister_trimp_from_stream(times, hrs, float(watch_rhr_cfg), float(watch_hrmax_cfg), 0.64, 1.92)
-        bias_pct = round(((tr_watch - tr_real_m) / tr_real_m) * 100.0, 1) if tr_real_m > 0 else None
+        # Misma sesion con el maximo del reloj: deja solo el error por el reposo, que si esta medido.
+        tr_real_hi = _banister_trimp_from_stream(times, hrs, rhr_real_mean, float(hrmax_hi), 0.64, 1.92)
+        bias_pct = _pct_off(tr_watch, tr_real_m)
 
         pahr = _calc_pahr_decoupling(vels, hrs) if a.get("cross_type", a.get("type")) in ("Run", "VirtualRun") else None
         is_strength = a.get("type") == "WeightTraining"
@@ -333,6 +355,7 @@ def build_algorithm_audit(
         total_real_m += tr_real_m
         total_real_f += tr_real_f
         total_watch_cfg += tr_watch
+        total_real_hi += tr_real_hi
         if a.get("trimp"):
             total_iv_trimp += float(a["trimp"])
 
@@ -350,8 +373,10 @@ def build_algorithm_audit(
                 "intervals_trimp": a.get("trimp"),
                 "banister_real_m": tr_real_m,
                 "banister_real_f": tr_real_f,
+                "banister_real_hi": tr_real_hi,
                 "banister_watch_cfg": tr_watch,
                 "watch_bias_pct": bias_pct,
+                "watch_bias_hi_pct": _pct_off(tr_watch, tr_real_hi),
                 "pahr": pahr,
                 "ppg_strength_caveat": is_strength,
                 "ppg_water_caveat": is_swim,
@@ -359,8 +384,11 @@ def build_algorithm_audit(
             }
         )
 
-    overall_bias = (
-        round(((total_watch_cfg - total_real_m) / total_real_m) * 100.0, 1) if total_real_m > 0 else None
+    overall_bias = _pct_off(total_watch_cfg, total_real_m)
+    overall_bias_hi = _pct_off(total_watch_cfg, total_real_hi)
+    bias_txt = watch_bias_text(overall_bias, overall_bias_hi)
+    hrmax_txt = (
+        f"tu máximo no está medido: {hrmax_obs} bpm es el pico más alto visto y el real puede ser mayor"
     )
     run_cmps_with_pahr = [x for x in act_comparisons if x["type"] in ("Run", "VirtualRun") and x.get("pahr")]
     latest_run_cmp = next(
@@ -384,26 +412,26 @@ def build_algorithm_audit(
     load_algo = {
         "id": "load",
         "title": "Carga interna Banister TRIMPexp + Pa:Hr",
-        "verdict_vs_watch": "Superior (corrige descalibración del reloj)",
+        "verdict_vs_watch": "Corrige el reposo del reloj; HRmáx sin medir",
         "verdict_level": "ok",
         "paper": "Banister (1991, TRIMPexp) · Friel/Coyle (Pa:Hr) · Bent et al. (2020, npj Digital Medicine) · Zhang et al. (2020) · INTERLIVE / Molina-Garcia et al. (2022, Sports Medicine)",
-        "formula": "Σ (Δt/60) · ΔHR · Y · exp(k·ΔHR) a ~1 Hz con rHR real y HRmax observado; Pa:Hr = (EF₁ − EF₂)/EF₁",
+        "formula": "Σ (Δt/60) · ΔHR · Y · exp(k·ΔHR) a ~1 Hz con rHR real y pico de FC observado; Pa:Hr = (EF₁ − EF₂)/EF₁",
         "watch_side": {
             "name": "Amazfit Bip 6 (zonas por defecto*)",
             "value": f"Rest {watch_rhr_cfg} / Max {watch_hrmax_cfg} bpm · Carga* {device.get('training_load_watch') or '—'} · VO₂Max* {vo2_val or '—'}",
             "problem": (
-                f"El reloj usa reposo={watch_rhr_cfg} y máx={watch_hrmax_cfg} bpm frente a tus valores medidos "
-                f"({rhr_real_mean} / {hrmax_obs} bpm), generando un sesgo de {overall_bias if overall_bias is not None else '—'} % "
-                f"en el total de {len(act_comparisons)} sesiones."
+                f"El reloj usa reposo={watch_rhr_cfg} y máx={watch_hrmax_cfg} bpm. Tu reposo medido es {rhr_real_mean} bpm; "
+                f"{hrmax_txt}. En {len(act_comparisons)} sesiones, {bias_txt}."
             ),
         },
         "open_side": {
             "name": "Banister TRIMPexp calibrado (1 Hz)",
             "value": f"Total {round(total_real_m,1)} (k=1,92) / {round(total_real_f,1)} (k=1,67) vs {round(total_watch_cfg,1)} sin calibrar",
             "feedback": (
-                f"[algoritmo validado] Al reemplazar las zonas por defecto ({watch_rhr_cfg}/{watch_hrmax_cfg} bpm) por tu rHR real "
-                f"({rhr_real_mean} bpm) y pico observado ({hrmax_obs} bpm), la carga pasa de "
-                f"{round(total_watch_cfg,1)} a {round(total_real_m,1)} ({overall_bias if overall_bias is not None else '—'} % sesgo).{pahr_txt}"
+                f"[algoritmo validado] Con tu rHR real ({rhr_real_mean} bpm) la carga pasa de {round(total_watch_cfg,1)} a "
+                f"{round(total_real_hi,1)} si tu máximo fuera {hrmax_hi} bpm"
+                + (f", o a {round(total_real_m,1)} si fuera el pico observado ({hrmax_obs} bpm)" if hrmax_hi > hrmax_obs else "")
+                + f": {bias_txt}.{pahr_txt}"
             ),
         },
         "audit_checks": [
@@ -419,9 +447,12 @@ def build_algorithm_audit(
             "hrmax_obs": hrmax_obs,
             "watch_rhr_cfg": watch_rhr_cfg,
             "watch_hrmax_cfg": watch_hrmax_cfg,
+            "hrmax_hi": hrmax_hi,
             "overall_bias_pct": overall_bias,
+            "overall_bias_hi_pct": overall_bias_hi,
             "total_real_m": round(total_real_m, 1),
             "total_real_f": round(total_real_f, 1),
+            "total_real_hi": round(total_real_hi, 1),
             "total_watch_cfg": round(total_watch_cfg, 1),
             "total_intervals_trimp": round(total_iv_trimp, 1),
             "outdoor_runs_n": outdoor_runs_n,
@@ -608,8 +639,13 @@ def build_algorithm_audit(
     total_bio_days = aligned_days + shifted_days
 
     missing_sleep_dates = [d["date"] for d in daily_series if not d.get("sleep_net_min")]
+    few_nights = [f"n={n} {name}" for n, name in ((len(hrv_rows), "HRV"), (len(sleep_mins), "sueño")) if n < 14]
     active_biases = [
-        f"Muestra corta (n={len(hrv_rows)} HRV, n={len(sleep_mins)} sueño < 14 noches): SWC y tendencias aún en calibración.",
+        *(
+            [f"Muestra corta ({', '.join(few_nights)}; menos de 14 noches): SWC y tendencias aún en calibración."]
+            if few_nights
+            else []
+        ),
         "Arranque en frío de CTL/ATL en Intervals.icu: los primeros 14–42 días subestiman fitness crónico real.",
         f"Datos faltantes no aleatorios (MNAR): {len(missing_sleep_dates)} día(s) sin sueño ({', '.join(missing_sleep_dates) or 'ninguno'}) y {len(partial_stress_days)} día(s) con estrés parcial <16 h.",
         "Extrapolación de estudios: UK Biobank (Windred, edad media ~62 años), cohorte observacional WHOOP (Leota), laboratorio corto (Depner/Lamon) y ausencia de validación PSG publicada para Amazfit Bip 6.",

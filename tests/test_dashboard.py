@@ -22,7 +22,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from common_utils import GPS_BLOCKED_KEYS  # noqa: E402
-from dashboard.algorithms import _calc_pahr_decoupling, _load_stream_map  # noqa: E402
+from dashboard.algorithms import _calc_pahr_decoupling, _load_stream_map, watch_bias_text  # noqa: E402
 from dashboard.metrics import (  # noqa: E402
     SYMPTOMS,
     _audit_hr_today,
@@ -326,6 +326,11 @@ def _write_wellness(
     )
 
 
+def _at(day: str, hour: int = 20) -> datetime:
+    """Momento en que se abre el panel, para que las pruebas no dependan de la fecha real."""
+    return datetime.fromisoformat(f"{day}T{hour:02d}:00:00").astimezone()
+
+
 def _day_verdict(
     nights: list[tuple[str, int, int | None, float | None]], loads: dict[str, float] | None = None
 ) -> dict:
@@ -412,7 +417,9 @@ class DashboardMetricsTests(unittest.TestCase):
             self.assertIsNotNone(rf)
             self.assertEqual(rf["activity_id"], "syn_run_01")
             self.assertEqual(rf["next_night"]["date"], "2025-05-04")
-            self.assertEqual(rf["next_night"]["rhr_delta"], 4)
+            # Con 3 dias previos no hay base: ni diferencia ni aviso de pulso alto.
+            self.assertIsNone(rf["next_night"]["rhr_delta"])
+            self.assertFalse(rf["next_night"]["rhr_high"])
             self.assertTrue(rf["next_night"]["was_running"])
             self.assertTrue(rf["pahr_non_stationary"])
 
@@ -531,7 +538,7 @@ class DashboardMetricsTests(unittest.TestCase):
 
             # Toma a las 10:30 -> preventiva info (no se oculta)
             save_journal_entry(ddir, {"date": "2025-05-04", "preworkout": "Pre-entreno", "preworkout_time": "10:30"})
-            ov_am = build_overview(ddir)
+            ov_am = build_overview(ddir, _at("2025-05-04"))
             self.assertEqual(ov_am["cross_analysis"]["running_focus"]["activity_id"], "syn_run_01")
             caf_am = ov_am["cross_analysis"]["caffeine_alerts"]
             self.assertTrue(any(c.get("preventive") and c.get("level") == "info" for c in caf_am))
@@ -540,7 +547,7 @@ class DashboardMetricsTests(unittest.TestCase):
 
             # Toma a las 15:00 -> preventiva warn con (+1d) en corte alto
             save_journal_entry(ddir, {"date": "2025-05-04", "preworkout": "Pre-entreno (~1 scoop)", "preworkout_time": "15:00"})
-            ov_pm = build_overview(ddir)
+            ov_pm = build_overview(ddir, _at("2025-05-04"))
             caf_pm = [c for c in ov_pm["cross_analysis"]["caffeine_alerts"] if c.get("preventive")]
             self.assertEqual(len(caf_pm), 1)
             self.assertEqual(caf_pm[0]["level"], "warn")
@@ -881,8 +888,9 @@ class DashboardMetricsTests(unittest.TestCase):
     def test_short_sleep_does_not_block_training(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ddir = Path(tmp)
-            _write_wellness(ddir, [*_steady_nights(10), ("2025-05-11", 240, 55, 84.0)])
-            ov = build_overview(ddir)
+            # 4 h 30 min: fuera del margen de 4 h, una sola noche corta no mueve el indice.
+            _write_wellness(ddir, [*_steady_nights(10), ("2025-05-11", 270, 55, 84.0)])
+            ov = build_overview(ddir, _at("2025-05-11"))
             by_day = ov["executive_verdict"]["by_day"]
             normal, short = _day_verdict([*_steady_nights(10), ("2025-05-11", 450, 55, 84.0)]), by_day["2025-05-11"]
             self.assertEqual(short["readiness_score"], normal["readiness_score"])  # el sueno no mueve el indice
@@ -1037,7 +1045,7 @@ class DashboardMetricsTests(unittest.TestCase):
                 "payload": {"heart_rate": {"today": arr}, "sleep": {"info": {"totalTime": 420, "startTime": 1500, "endTime": 1920}}},
             }
             (ddir / "watch_snapshots" / "2025-05-04_180000.json").write_text(json.dumps(snap), encoding="utf-8")
-            day = build_overview(ddir)["daily_series"][-1]
+            day = build_overview(ddir, _at("2025-05-04"))["daily_series"][-1]
             self.assertEqual((day["hr_aligned"], day["hr_missing_min"]), (False, 40))
             self.assertTrue(day["sleep_hr"]["reliable_alignment"])
 
@@ -1062,6 +1070,171 @@ class DashboardMetricsTests(unittest.TestCase):
         # Tras una noche suficiente vuelve el verde: el aviso es por la noche corta de hoy.
         self.assertEqual(_day_verdict([*three, ("2025-05-12", 450, 55, 84.0)])["status_level"], "ok")
 
+    def test_a_few_minutes_of_sleep_never_flip_the_index(self) -> None:
+        weeks = {
+            360: [*_steady_nights(8), ("2025-05-09", 330, 55, 84.0), ("2025-05-10", 330, 55, 84.0)],  # otras 2 cortas
+            240: _steady_nights(10),
+        }
+        for limit, before in weeks.items():
+            days = {m: _day_verdict([*before, ("2025-05-11", m, 55, 84.0)]) for m in range(limit - 3, limit + 34)}
+            scores = [days[m]["readiness_score"] for m in sorted(days)]
+            self.assertLessEqual(max(b - a for a, b in zip(scores, scores[1:])), 1, limit)
+            self.assertEqual(scores, sorted(scores), limit)
+            # Los limites decididos no se mueven: el ambar sigue siendo por debajo de 6 h (o de 4 h).
+            self.assertEqual((days[limit - 1]["readiness_score"], days[limit - 1]["status_level"]), (73, "warn"))
+            self.assertEqual((days[limit]["readiness_score"], days[limit]["status_level"]), (74, "ok"))
+            normal = _day_verdict([*_steady_nights(10), ("2025-05-11", 450, 55, 84.0)])["readiness_score"]
+            self.assertEqual(days[limit + 30]["readiness_score"], normal)
+            # El consejo es casi el mismo a los dos lados y dice lo cerca que estuvo.
+            self.assertIn("a 1 min del límite de 4 h" if limit == 240 else "a 1 min de las 6 h", days[limit - 1]["action_text"])
+            self.assertIn("justo en el límite", days[limit]["action_text"])
+            self.assertIn(f"solo 8 min sobre el límite de {limit // 60} h", days[limit + 8]["action_text"])
+            self.assertIn("sesión más corta", days[limit + 8]["status_label"])
+        # Lejos del limite no se habla de minutos.
+        far = _day_verdict([*weeks[360], ("2025-05-11", 300, 55, 84.0)])
+        self.assertNotIn("se quedó a", far["action_text"])
+
+    def _nap_day(self, naps: object, minutes: int = 296, snapshots: tuple = ()) -> tuple[dict, dict]:
+        """(fila del dia, veredicto) de una noche de `minutes` con las siestas que envio el reloj."""
+        with tempfile.TemporaryDirectory() as tmp:
+            ddir = Path(tmp)
+            _write_wellness(ddir, [*_steady_nights(10), ("2025-05-11", minutes, 55, 84.0)])
+            for hour, value in (*snapshots, ("21", naps)):
+                if value is None:
+                    continue
+                sleep = {"info": {"totalTime": minutes, "startTime": 1550, "endTime": 1550 + minutes}, "naps": value}
+                snap = {"received_at": f"2025-05-11T{hour}:00:00-05:00", "payload": {"sleep": sleep}}
+                (ddir / "watch_snapshots" / f"2025-05-11_{hour}0000.json").write_text(json.dumps(snap), encoding="utf-8")
+            ov = build_overview(ddir, _at("2025-05-11", 22))
+        return ov["daily_series"][-1], ov["executive_verdict"]["by_day"]["2025-05-11"]
+
+    def test_naps_count_as_sleep_but_stay_apart_from_the_night(self) -> None:
+        nap = {"length": 97, "start": 2561, "stop": 2661}
+        row, day = self._nap_day([nap])
+        self.assertEqual((row["sleep_net_min"], row["nap_min"], row["sleep_with_naps_min"]), (296, 97, 393))
+        self.assertEqual(day["sleep"]["level"], "warn")
+        self.assertIn("6h 33m de sueño: 4h 56m de noche y 1h 37m de siesta", day["sleep"]["text"])
+        self.assertIn("siesta 1h 37m", next(i for i in day["insights"] if i["id"] == "sleep")["delta"])
+        # La siesta tambien vale para el limite de 4 h.
+        self.assertEqual(self._nap_day([], 200)[1]["status_level"], "warn")
+        self.assertEqual(self._nap_day([nap], 200)[1]["status_level"], "ok")
+        # Un envio posterior sin la siesta no la borra.
+        self.assertEqual(self._nap_day([], snapshots=(("19", [nap]),))[0]["nap_min"], 97)
+        # No cuentan: la del dia anterior, la que pisa la noche ni las imposibles.
+        for bad in (
+            {"length": 60, "start": 1200, "stop": 1260},
+            {"length": 60, "start": 1700, "stop": 1760},
+            {"length": 600, "start": 2561, "stop": 2661},
+            {"length": 60},
+            "x",
+        ):
+            self.assertEqual(self._nap_day([bad])[0]["nap_min"], 0, bad)
+        # Sin envio del reloj no se sabe si hubo siesta, y se dice.
+        row, day = self._nap_day(None)
+        self.assertEqual((row["nap_min"], row["sleep_with_naps_min"]), (None, 296))
+        self.assertIn("no se sabe si hubo siesta", next(i for i in day["insights"] if i["id"] == "sleep")["why"])
+
+    def test_every_day_has_its_own_verdict(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ddir = Path(tmp)
+            _write_wellness(
+                ddir, [*_steady_nights(10), ("2025-05-11", 0, None, None), ("2025-05-12", 450, 55, 84.0)], {"2025-05-10": 60.0}
+            )
+            ov = build_overview(ddir, _at("2025-05-12"))
+        by_day = ov["executive_verdict"]["by_day"]
+        self.assertEqual(set(by_day), {d["date"] for d in ov["daily_series"]})
+        empty = by_day["2025-05-11"]
+        self.assertEqual((empty["readiness_score"], empty["status_tag"]), (None, "SIN DATOS"))
+        self.assertEqual(empty["sleep"]["label"], "Sin dato de sueño")
+        # Sin noche que comparar, pero la sesion de la vispera si existio.
+        self.assertIn("Fuerza sintetica", next(i for i in empty["insights"] if i["id"] == "load")["delta"])
+        self.assertNotIn("2025-05-11", [r["date"] for r in ov["cross_analysis"]["t_minus_1_matrix"]])
+
+    def test_weekly_average_belongs_to_each_day(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ddir = Path(tmp)
+            low = [(f"2025-05-{d:02d}", 300, 50, 60.0) for d in range(1, 8)]
+            # Falta el 10/05: la ventana es de 7 dias de calendario, no de 7 filas.
+            high = [(f"2025-05-{d:02d}", 480, 60, 90.0) for d in (8, 9, 11, 12, 13, 14)]
+            _write_wellness(ddir, [*low, *high])
+            ov = build_overview(ddir, _at("2025-05-14"))
+        by_day = ov["rolling_7d_by_day"]
+        self.assertEqual((by_day["2025-05-07"]["sleep_avg_min"], by_day["2025-05-07"]["rhr_avg"]), (300, 50.0))
+        self.assertEqual((by_day["2025-05-14"]["sleep_avg_min"], by_day["2025-05-14"]["sleep_nights"]), (480, 6))
+        self.assertEqual(ov["rolling_7d"], by_day["2025-05-14"])
+
+    def test_high_resting_pulse_needs_a_base_and_your_own_variation(self) -> None:
+        def row(nights: list) -> dict:
+            with tempfile.TemporaryDirectory() as tmp:
+                _write_wellness(Path(tmp), nights)
+                return build_overview(Path(tmp))["cross_analysis"]["t_minus_1_matrix"][0]
+
+        first = row([("2025-05-01", 450, 55, 84.0), ("2025-05-02", 450, 64, 84.0)])
+        self.assertEqual((first["rhr_delta"], first["rhr_high"]), (None, False))
+        self.assertIn("aún sin base", first["takeaway"])
+        high = row([*_steady_nights(10), ("2025-05-11", 450, 64, 84.0)])
+        self.assertEqual((high["rhr_delta"], high["rhr_high"]), (9, True))
+        self.assertIn("+9 bpm sobre tu base", high["takeaway"])
+        self.assertNotIn("fatiga", high["takeaway"])  # el pulso no dice por que subio
+        # Quien varia 6 bpm de un dia a otro no tiene el pulso alto por 3.
+        noisy = [(f"2025-05-{i + 1:02d}", 450, 55 + (i % 3 - 1) * 6, 84.0) for i in range(12)]
+        calm = row([*noisy, ("2025-05-13", 450, 58, 84.0)])
+        self.assertEqual((calm["rhr_delta"], calm["rhr_high"]), (3, False))
+
+    def test_night_pulse_averages_only_reliable_nights(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ddir = Path(tmp)
+            _build_synthetic_data_dir(ddir)
+            good = build_overview(ddir)["cross_analysis"]
+            snap_p = ddir / "watch_snapshots" / "2025-05-04_090000.json"
+            snap = json.loads(snap_p.read_text(encoding="utf-8"))
+            # Faltan 20 min y el pulso sube a mitad de la noche: la media depende de que hora se suponga.
+            snap["payload"]["heart_rate"]["today"] = [58] * 300 + [100] * 220
+            snap_p.write_text(json.dumps(snap), encoding="utf-8")
+            ov = build_overview(ddir)
+        run = lambda c: next(g for g in c["groups_comparison"] if g["category"] == "run")  # noqa: E731
+        self.assertEqual((run(good)["sleep_hr_avg"], run(good)["sleep_hr_n"]), (58.0, 1))
+        self.assertIn("FC sueño 58.0 bpm (+3.0 vs la noche fiable anterior)", good["late_exercise_alerts"][0]["measured_impact"])
+        cross = ov["cross_analysis"]
+        self.assertEqual((run(cross)["sleep_hr_avg"], run(cross)["sleep_hr_n"]), (None, 0))
+        alert = cross["late_exercise_alerts"][0]
+        self.assertEqual((alert["sleep_hr_reliable"], alert["sleep_hr_delta"]), (False, None))
+        self.assertIn("FC sueño ≈", alert["measured_impact"])
+
+    def test_watch_bias_is_a_range_because_max_pulse_is_not_measured(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _build_synthetic_data_dir(Path(tmp))
+            ov = build_overview(Path(tmp))
+        load = next(a for a in ov["algorithm_audit"]["algorithms"] if a["id"] == "load")
+        c = load["calibration"]
+        self.assertEqual((c["hrmax_obs"], c["hrmax_hi"]), (190, 199))
+        self.assertLess(c["overall_bias_pct"], c["overall_bias_hi_pct"])
+        self.assertLess(c["overall_bias_hi_pct"], 0)  # el error por el reposo queda en los dos casos
+        for text in (load["watch_side"]["problem"], load["open_side"]["feedback"]):
+            self.assertIn(f"entre {-c['overall_bias_hi_pct']} % y {-c['overall_bias_pct']} %", text)
+        self.assertIn("tu máximo no está medido", load["watch_side"]["problem"])
+        self.assertNotIn("HRmax observad", json.dumps(ov, ensure_ascii=False))
+        run = next(w for w in ov["cross_analysis"]["by_workout_type"] if w["type"] == "Run")
+        self.assertLess(run["watch_bias_pct"], run["watch_bias_hi_pct"])
+        self.assertIn("watch_bias_hi_pct", ov["cross_analysis"]["running_focus"])
+        self.assertEqual(watch_bias_text(-12.0, -12.0), "el reloj subestima la carga un 12.0 %")
+        self.assertEqual(watch_bias_text(4.0, 9.0), "el reloj sobrestima la carga entre 4.0 % y 9.0 %")
+        self.assertEqual(watch_bias_text(-3.0, 2.0), "el error del reloj va de -3.0 % a +2.0 %")
+        self.assertEqual(watch_bias_text(None, None), "sin comparación con el reloj")
+
+    def test_notes_name_real_buttons_and_real_sample_size(self) -> None:
+        for count, short in ((10, True), (16, False)):
+            with tempfile.TemporaryDirectory() as tmp:
+                nights = _steady_nights(count)
+                _write_wellness(Path(tmp), nights)
+                ov = build_overview(Path(tmp), _at("2025-05-20"))
+            biases = " ".join(ov["algorithm_audit"]["reliability_and_biases"]["active_biases"])
+            self.assertEqual("Muestra corta" in biases, short, count)
+            alert = next(a["text"] for a in ov["sync_status"]["alerts"] if a["code"] == "hrv_pending")
+            page = (ROOT / "dashboard" / "static" / "index.html").read_text(encoding="utf-8")
+            button = alert.split("'")[1]
+            self.assertRegex(page, rf"<button[^>]*>\s*{button}\s*</button>")
+
     def test_low_hrv_today_is_always_mentioned(self) -> None:
         day = _day_verdict([*_steady_nights(16), ("2025-05-17", 450, 55, 73.0)])
         self.assertEqual(day["status_level"], "ok")
@@ -1085,7 +1258,7 @@ class DashboardMetricsTests(unittest.TestCase):
             _write_wellness(Path(tmp), nights)
             for day, keys in answers.items():
                 save_journal_entry(Path(tmp), {"date": day, "symptoms": keys})
-            return build_overview(Path(tmp))
+            return build_overview(Path(tmp), _at(max([nights[-1][0], *answers])))
 
     def test_symptoms_never_allow_green(self) -> None:
         nights = [*_steady_nights(10), ("2025-05-11", 480, 55, 88.0)]
@@ -1207,6 +1380,10 @@ class DashboardMetricsTests(unittest.TestCase):
     def test_night_text_belongs_to_the_selected_night(self) -> None:
         self._run_page_check("night_text_check.mjs")
 
+    @unittest.skipUnless(shutil.which("node"), "requiere node")
+    def test_each_day_shows_only_its_own_data(self) -> None:
+        self._run_page_check("verdict_day_check.mjs")
+
     def test_empty_data_dir_does_not_crash(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             self.assertIsNone(build_overview(Path(tmp))["executive_verdict"]["readiness_score"])
@@ -1279,13 +1456,60 @@ class DashboardMetricsTests(unittest.TestCase):
         # Las horas de recuperacion y la HRV pendiente son de ahora: no describen un dia pasado.
         with tempfile.TemporaryDirectory() as tmp:
             ddir = Path(tmp)
-            tired = [("2025-05-11", 450, 64, 50.0), ("2025-05-12", 450, 64, 50.0)]
+            tired = [("2025-05-11", 450, 64, 50.0), ("2025-05-12", 450, 64, None)]
             _write_wellness(ddir, [*_steady_nights(10), *tired], {"2025-05-10": 60.0, "2025-05-11": 60.0})
             self._write_snapshot(ddir, "2025-05-12", 1440, recovery_hours=31)
-            by_day = build_overview(ddir)["executive_verdict"]["by_day"]
+            by_day = build_overview(ddir, _at("2025-05-12"))["executive_verdict"]["by_day"]
+            # Un envio de hace mas de un dia ya no dice cuanto falta para recuperarse.
+            self._write_snapshot(ddir, "2025-05-11", 1440, recovery_hours=31)
+            stale = build_overview(ddir, _at("2025-05-12"))["executive_verdict"]
         for note in ("El reloj estima 31 h", "Provisional hasta confirmar HRV de hoy"):
             self.assertIn(note, by_day["2025-05-12"]["action_text"])
             self.assertNotIn(note, by_day["2025-05-11"]["action_text"])
+        self.assertEqual(stale["status_level"], by_day["2025-05-12"]["status_level"])
+        self.assertNotIn("El reloj estima", stale["by_day"]["2025-05-12"]["action_text"])
+
+    def test_old_data_never_gives_todays_advice(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ddir = Path(tmp)
+            _write_wellness(ddir, _steady_nights(12))
+            fresh = build_overview(ddir, _at("2025-05-12"))["executive_verdict"]
+            self.assertEqual((fresh["status_level"], fresh["date"]), ("ok", "2025-05-12"))
+            # Ayer, hace diez dias o hace meses: el ultimo verde no vale para hoy, y sigue en su dia.
+            for now, age in (("2025-05-13", "de ayer (12/05)"), ("2025-05-22", "hace 10 días (12/05)"), ("2025-09-12", "hace 123 días")):
+                ov = build_overview(ddir, _at(now, 0))
+                v = ov["executive_verdict"]
+                self.assertEqual((v["date"], v["status_level"], v["readiness_score"]), (now, "info", None))
+                self.assertIn("faltan los datos de hoy", v["status_label"])
+                self.assertIn(age, v["cards"][0]["text"])
+                self.assertIsNone(v["hrv_pending_badge"])
+                self.assertEqual(ov["daily_series"][-1]["date"], now)
+                self.assertEqual(ov["local_synthesis"]["status_level"], "info")
+                self.assertIn("el 2025-05-12", next(c["text"] for c in ov["local_synthesis"]["cards"] if "cardíaca" in c["title"]))
+                self.assertEqual(v["by_day"]["2025-05-12"], fresh["by_day"]["2025-05-12"])
+                self.assertIn(now, v["by_day"])  # la pagina lee el consejo de hoy de aqui
+            # Un registro con fecha futura, guardado antes de que el Diario las rechazara, tampoco es hoy.
+            (ddir / "journal.json").write_text(json.dumps({"entries": {"2025-12-01": {"symptoms": ["fever"]}}}), encoding="utf-8")
+            v = build_overview(ddir, _at("2025-05-12"))["executive_verdict"]
+            self.assertEqual((v["date"], v["status_level"]), ("2025-05-12", "ok"))
+
+    def test_today_with_only_steps_waits_for_pulse_or_hrv(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ddir = Path(tmp)
+            _write_wellness(ddir, [*_steady_nights(12), ("2025-05-13", 0, None, None)])
+            v = build_overview(ddir, _at("2025-05-13", 7))["executive_verdict"]
+            self.assertEqual((v["date"], v["readiness_score"]), ("2025-05-13", None))
+            _write_wellness(ddir, [*_steady_nights(12), ("2025-05-13", 450, 55, None)])
+            v = build_overview(ddir, _at("2025-05-13", 7))["executive_verdict"]
+            self.assertEqual((v["status_level"], v["hrv_pending_badge"]), ("ok", "Provisional: HRV de hoy pendiente"))
+
+    def test_symptoms_reach_today_without_new_data(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _write_wellness(Path(tmp), _steady_nights(12))
+            save_journal_entry(Path(tmp), {"date": "2025-05-12", "symptoms": ["palpitations"]})
+            v = build_overview(Path(tmp), _at("2025-05-14"))["executive_verdict"]
+        self.assertEqual((v["date"], v["status_level"], v["readiness_score"]), ("2025-05-14", "alert", None))
+        self.assertIn("revisión médica", v["status_label"])
 
     def test_bedtime_limits(self) -> None:
         for start, label in ((29, "Alineado"), (30, "Algo tarde"), (119, "Algo tarde"), (120, "Muy tarde")):
@@ -1472,6 +1696,120 @@ class DashboardMetricsTests(unittest.TestCase):
             s_ride = next(s for s in d6["eat_sessions"] if s["id"] == "ride_session")
             self.assertEqual(s_ride["met_low"], int(round((4.0 - 1.0) * 80.0 * 0.5)))
             self.assertEqual(s_ride["met_high"], int(round((8.0 - 1.0) * 80.0 * 0.5)))
+
+
+@unittest.skipUnless(shutil.which("git"), "requiere git")
+class BackupToolTests(unittest.TestCase):
+    """Respaldo contra repositorios Git temporales: nunca toca los datos ni el repositorio reales."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.data, self.vault, self.remote = self.base / "data", self.base / "vault", self.base / "remote.git"
+        self._git("init", "-q", "--bare", "-b", "main", str(self.remote))
+        self._git("init", "-q", "-b", "main", str(self.vault))
+        for args in (("config", "user.name", "Prueba"), ("config", "user.email", "prueba@example.com"),
+                     ("config", "commit.gpgsign", "false"), ("remote", "add", "origin", str(self.remote))):
+            self._git("-C", str(self.vault), *args)
+        self.data.mkdir()
+        self._put("journal.json", {"updated_at": "2025-05-01T08:00:00-05:00", "entries": {"2025-05-01": {"rpe": 3}}})
+        self._put("athlete_profile.json", {"updated_at": "2025-05-01T08:00:00-05:00", "weight_kg": 70})
+        self._put("intervals_wellness.json", {"items": [{"id": "2025-05-01", "hrv": 80}, {"id": "2025-05-02", "hrv": 81}]})
+        self._put("intervals_activities.json", {"items": [{"id": "a1", "start_date_local": "2025-05-01T09:00:00", "latlng": [1, 2]}]})
+        self._put("watch_latest.json", {"received_at": "2025-05-01T08:00:00-05:00"})
+        self._put("watch_snapshots/s1.json", {"payload": {"hr": 60}})
+        (self.data / "watch_history.jsonl").write_text('{"received_at": "2025-05-01"}\n', encoding="utf-8")
+
+    def _git(self, *args: str) -> str:
+        return subprocess.run(["git", *args], capture_output=True, text=True, check=True).stdout.strip()
+
+    def _put(self, name: str, doc: object) -> None:
+        path = self.data / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps(doc), encoding="utf-8")
+
+    def _get(self, name: str, root: Path | None = None) -> dict:
+        return json.loads(((root or self.data) / name).read_text(encoding="utf-8"))
+
+    def _tool(self, *args: str) -> subprocess.CompletedProcess[str]:
+        script = Path(__file__).resolve().parents[1] / "tools" / "sync_cloud_data.py"
+        return subprocess.run(
+            [sys.executable, str(script), "--data-dir", str(self.data), "--vault-dir", str(self.vault), *args],
+            capture_output=True, text=True, timeout=60,
+        )
+
+    def test_backup_and_restore_on_a_new_computer(self) -> None:
+        self.assertEqual(self._tool("--push").returncode, 0)
+        self.assertEqual(self._git("-C", str(self.remote), "rev-list", "--count", "main"), "1")
+        self.assertNotIn("latlng", (self.vault / "data" / "intervals_activities.json").read_text(encoding="utf-8"))
+        before = {p.relative_to(self.data): p for p in self.data.rglob("*") if p.is_file()}
+        old = self.data.rename(self.base / "old")
+        self.assertEqual(self._tool("--pull").returncode, 0)
+        self.assertEqual({p.relative_to(self.data) for p in self.data.rglob("*") if p.is_file()}, set(before))
+        self.assertEqual(self._get("athlete_profile.json"), self._get("athlete_profile.json", old))
+        self.assertEqual(stat.S_IMODE((self.data / "journal.json").stat().st_mode), 0o600)
+        self.assertIn("Sin cambios", self._tool("--push").stdout)
+
+    def test_restore_adds_what_is_missing_and_keeps_newer_local_data(self) -> None:
+        self._tool("--push")
+        later = "2025-05-03T08:00:00-05:00"
+        self._put("journal.json", {"updated_at": later, "entries": {"2025-05-01": {"rpe": 9}, "2025-05-03": {"symptoms": ["fever"]}}})
+        self._put("athlete_profile.json", {"updated_at": later, "weight_kg": 72})
+        self._put("intervals_wellness.json", {"items": [{"id": "2025-05-02", "hrv": 90}, {"id": "2025-05-03", "hrv": 70}]})
+        self._put("intervals_activities.json", {"items": [{"id": "a2", "start_date_local": "2025-05-03T09:00:00"}]})
+        self._put("watch_latest.json", {"received_at": later})
+        self._put("watch_snapshots/s1.json", {"payload": {"hr": 99}})
+        self._put("watch_snapshots/s2.json", {"payload": {"hr": 61}})
+        self._tool("--pull")
+        self.assertEqual(self._get("watch_snapshots/s1.json")["payload"]["hr"], 99)
+        (self.data / "watch_snapshots" / "s1.json").unlink()
+        (self.data / "watch_history.jsonl").write_text('{"received_at": "2025-05-03"}\n', encoding="utf-8")
+        self.assertEqual(self._tool("--pull").returncode, 0)
+        self.assertEqual(self._get("journal.json")["entries"], {"2025-05-01": {"rpe": 9}, "2025-05-03": {"symptoms": ["fever"]}})
+        self.assertEqual(self._get("athlete_profile.json")["weight_kg"], 72)
+        self.assertEqual(
+            [(w["id"], w["hrv"]) for w in self._get("intervals_wellness.json")["items"]],
+            [("2025-05-01", 80), ("2025-05-02", 90), ("2025-05-03", 70)],
+        )
+        self.assertEqual([a["id"] for a in self._get("intervals_activities.json")["items"]], ["a2", "a1"])
+        self.assertEqual(self._get("watch_latest.json")["received_at"], later)
+        self.assertEqual({p.name for p in (self.data / "watch_snapshots").iterdir()}, {"s1.json", "s2.json"})
+        self.assertEqual(len((self.data / "watch_history.jsonl").read_text(encoding="utf-8").splitlines()), 2)
+        # Repetirlo no cambia nada, y un dia borrado del diario vuelve solo si estaba en el respaldo.
+        self.assertIn("Restaurados 0 archivos", self._tool("--pull").stdout)
+        self._put("journal.json", {"updated_at": later, "entries": {}})
+        self._tool("--pull")
+        self.assertEqual(self._get("journal.json")["entries"], {"2025-05-01": {"rpe": 3}})
+        # Si el perfil del respaldo es mas reciente (otro equipo), ese es el que vale.
+        self._put("athlete_profile.json", {"updated_at": "2025-04-01T08:00:00-05:00", "weight_kg": 60})
+        self._tool("--pull")
+        self.assertEqual(self._get("athlete_profile.json")["weight_kg"], 70)
+
+    def test_failed_upload_is_reported_and_retried(self) -> None:
+        self._tool("--push")
+        self._put("journal.json", {"entries": {"2025-05-04": {"rpe": 5}}})
+        self._git("-C", str(self.vault), "remote", "set-url", "origin", str(self.base / "no-existe.git"))
+        failed = self._tool("--push")
+        self.assertEqual(failed.returncode, 1)
+        self.assertIn("SIN SUBIR", failed.stderr)
+        self._git("-C", str(self.vault), "remote", "set-url", "origin", str(self.remote))
+        self.assertIn("subido correctamente", self._tool("--push").stdout)
+        self.assertEqual(self._git("-C", str(self.remote), "rev-list", "--count", "main"), "2")
+
+    def test_damaged_files_are_named_and_never_replace_a_good_copy(self) -> None:
+        self._tool("--push")
+        (self.data / "journal.json").write_text("{roto", encoding="utf-8")
+        self._put("athlete_profile.json", {"updated_at": "2025-05-03T08:00:00-05:00", "weight_kg": 72})
+        (self.data / "watch_history.jsonl").write_text('{"received_at": "2025-05-01"}\n{roto\n', encoding="utf-8")
+        res = self._tool("--push")
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("journal.json", res.stderr)
+        self.assertIn("watch_history.jsonl (1 linea(s))", res.stderr)
+        self.assertIn("subido correctamente", res.stdout)  # lo sano si se respalda
+        self.assertEqual(self._get("journal.json", self.vault / "data")["entries"], {"2025-05-01": {"rpe": 3}})
+        self.assertEqual(self._tool("--pull").returncode, 0)  # y el danado se recupera del respaldo
+        self.assertEqual(self._get("journal.json")["entries"], {"2025-05-01": {"rpe": 3}})
 
 
 class DashboardServerSecurityTests(unittest.TestCase):
